@@ -6,10 +6,11 @@
 
 import { Application, Container, Graphics, Text } from "pixi.js";
 import type { GameSpec, EntityDef } from "../types/spec.ts";
-import type { EngineState } from "./engineState.ts";
+import { emptyTally, type EngineState } from "./engineState.ts";
 import { Background } from "./Background.ts";
 import { attachAvatar } from "./avatar.ts";
 import { makeHiveLogo } from "./hiveLogo.ts";
+import { sound } from "../audio/sound.ts";
 import type { HiveFeed, BlockInfo } from "../hive/HiveFeed.ts";
 import type { PostFeed, HivePost } from "../hive/PostFeed.ts";
 import type { CosmeticRender } from "../cosmetics/progression.ts";
@@ -25,6 +26,7 @@ interface Obstacle {
   special?: boolean; // block/whale coin — show a +points popup on collect
   post?: HivePost;   // post-coin — surface author + title on collect
   heal?: boolean;    // heart — restores a life (up to the run's starting max) instead of scoring
+  chime?: { kind: "block"; ops: number } | { kind: "whale" }; // how a chain coin sounds when collected
 }
 
 interface Billboard { node: Container; vx: number; w: number; }
@@ -66,7 +68,7 @@ const LEVEL_ARC: { name: string; sub: string }[] = [
   { name: "The Deep Chain", sub: "no machine can follow you here" },
   { name: "The Long Fork", sub: "hold the line" },
 ];
-function levelArc(level: number): { name: string; sub: string } {
+export function levelArc(level: number): { name: string; sub: string } {
   const base = LEVEL_ARC[(level - 1) % LEVEL_ARC.length];
   const loop = Math.floor((level - 1) / LEVEL_ARC.length);
   return loop === 0 ? base : { name: `${base.name} ▾${loop + 1}`, sub: "deeper into the chain" };
@@ -126,6 +128,8 @@ export class RunnerEngine {
   // Ops in the most recent Hive block, which sets how wide the next hazards are. Starts
   // mid-range so the first seconds before a block arrives are not trivially easy.
   private blockOps = 24;
+  private tally = emptyTally();                // the run report's numbers (shared with state.tally)
+  private witnessesSeen = new Set<string>();
 
   private state: EngineState;
   private sx: number;
@@ -179,7 +183,7 @@ export class RunnerEngine {
     onState?: (s: EngineState) => void,
     private hiveFeed?: HiveFeed,
     private postFeed?: PostFeed,
-    private onPost?: (post: HivePost) => void, // fired when a post-coin is collected
+    private onPost?: (post: HivePost, points: number) => void, // fired when a post-coin is collected
     private cos: CosmeticRender = DEFAULT_COS, // equipped cosmetics (skin/parcel/trail/theme)
     ghosts: RaceGhost[] = [],                  // real-score rivals to race in-world
     private onGhostPass?: (label: string) => void,
@@ -203,7 +207,7 @@ export class RunnerEngine {
       // streak and quests) in a game where every hazard is individually clearable, which
       // made death close to unreachable. Bonuses still help; they no longer remove the stakes.
       score: 0, lives: Math.min(MAX_START_LIVES, (spec.rules.lives ?? 3) + bonusLives), level: 1,
-      target: this.targetForLevel(1), caught: 0, elapsed: 0, over: false,
+      target: this.targetForLevel(1), caught: 0, elapsed: 0, over: false, tally: this.tally,
     };
     this.maxLives = this.state.lives;
     const rampParam = spec.rules.difficulty?.param;
@@ -294,7 +298,9 @@ export class RunnerEngine {
       this.magnetTick(f);
       this.moveAndCollide(f);
       this.levelTimeMs += dt;
-      this.scoreExact += (dt / 100) * this.scoreMultiplier * this.perkScoreMult;
+      const timePts = (dt / 100) * this.scoreMultiplier * this.perkScoreMult;
+      this.scoreExact += timePts;
+      this.tally.points.time += timePts;
       this.state.score = Math.floor(this.scoreExact);
       if (this.levelTimeMs >= this.state.target * 1000) this.beginNextLevel();
       this.syncHud();
@@ -307,7 +313,7 @@ export class RunnerEngine {
 
   private jump() {
     if (this.state.over) return;
-    if (this.grounded) { this.vy = -this.jumpV; this.grounded = false; }
+    if (this.grounded) { this.vy = -this.jumpV; this.grounded = false; sound.jump(); }
   }
 
   // Release the button early and the rise is cut short — a tap is a hop, a hold is a full
@@ -331,19 +337,25 @@ export class RunnerEngine {
   // Each real Hive block => a pulse + a floating "block coin"; a big real transfer => a golden whale coin.
   private onNewBlock(info: BlockInfo) {
     this.pulse();
+    // the report's "chain you carried": every real block sealed while you were running
+    const t = this.tally;
+    t.blocks += 1; t.ops += info.opCount; t.lastBlock = info.num;
+    if (!t.firstBlock) t.firstBlock = info.num;
+    if (info.witness) { this.witnessesSeen.add(info.witness); t.witnesses = this.witnessesSeen.size; }
+    sound.blockArrived(info.opCount); // the chain's heartbeat: a soft tick pitched by this block's size
     // This block now shapes the next few seconds of obstacles, not just the coin it drops.
     this.blockOps = info.opCount;
     // block coin grows with the number of ops in the block (busier block = bigger reward)
     const r = Math.min(46, 15 + info.opCount * 0.9);
     const label = info.witness ? `#${info.num}\n@${info.witness}` : `#${info.num}`;
-    this.spawnSpecial(30 + Math.round(info.opCount * 1.5), 0x5a9bff, label, r, this.groundY - 118, info.witness);
+    this.spawnSpecial(30 + Math.round(info.opCount * 1.5), 0x5a9bff, label, r, this.groundY - 118, info.witness, { kind: "block", ops: info.opCount });
     if (info.topTransfer && info.topTransfer.amount >= 100) {
       const tt = info.topTransfer;
-      this.spawnSpecial(160, 0xffcf3f, `TX ${Math.round(tt.amount)} ${tt.symbol}`, 22, this.groundY - 178);
+      this.spawnSpecial(160, 0xffcf3f, `TX ${Math.round(tt.amount)} ${tt.symbol}`, 22, this.groundY - 178, undefined, { kind: "whale" });
     }
   }
 
-  private spawnSpecial(value: number, color: number, label: string, r: number, y: number, avatar?: string) {
+  private spawnSpecial(value: number, color: number, label: string, r: number, y: number, avatar?: string, chime?: Obstacle["chime"]) {
     const gfx = new Graphics().circle(0, 0, r).fill(color);
     gfx.circle(0, 0, r).stroke({ width: 2, color: 0xffffff, alpha: 0.7 });
     const t = new Text({ text: label, style: { fontFamily: "system-ui", fontSize: 12, fontWeight: "700", fill: 0xffffff, align: "center", stroke: { color: 0x081426, width: 3 } } });
@@ -352,7 +364,7 @@ export class RunnerEngine {
     if (avatar) attachAvatar(gfx, avatar, r);
     gfx.position.set(this.spec.world.width + r + 20, y);
     this.layer.addChild(gfx);
-    this.obstacles.push({ gfx, vx: -this.currentScrollSpeed(), kind: "pickup", value, w: r * 2, h: r * 2, special: true });
+    this.obstacles.push({ gfx, vx: -this.currentScrollSpeed(), kind: "pickup", value, w: r * 2, h: r * 2, special: true, chime });
   }
 
   // --- posts in the world: billboards (scenery) + post-coins (collectible) ----
@@ -635,7 +647,8 @@ export class RunnerEngine {
     const r = 22;
     const gfx = new Graphics().circle(0, 0, r).fill(0xc86bff);
     gfx.circle(0, 0, r).stroke({ width: 2, color: 0xffffff, alpha: 0.8 });
-    const badge = new Text({ text: "📝", style: { fontFamily: "system-ui", fontSize: 16, align: "center" } });
+    // name the post before you reach it: whose post it is, not just a 📝 icon
+    const badge = new Text({ text: `📝 @${post.author}`, style: { fontFamily: "system-ui", fontSize: 12, fontWeight: "700", fill: 0xf2e9ff, align: "center", stroke: { color: 0x1b1030, width: 3 } } });
     badge.anchor.set(0.5); badge.position.set(0, -r - 14);
     gfx.addChild(badge);
     attachAvatar(gfx, post.author, r);
@@ -708,6 +721,7 @@ export class RunnerEngine {
   private beginNextLevel() {
     this.showBanner("Block delivered!", `handed off to the Witness · ${levelArc(this.state.level).name} cleared`);
     this.state.level += 1;
+    sound.levelUp(this.state.level); // fanfare, and the music's tempo steps up with the level
     this.levelTimeMs = 0;
     this.state.target = this.targetForLevel(this.state.level);
     this.speedMult *= 1.08;
@@ -800,23 +814,35 @@ export class RunnerEngine {
         this.state.lives += 1; // replenish a lost life
         this.flash(0xff6b9a);
         this.floatPoints(o.gfx.position.x, o.gfx.position.y, "+1 ♥");
+        sound.heart();
       } else {
         const mult = this.scoreMultiplier * this.perkScoreMult * this.perkCoinMult; // perks apply in Free-play only
         const gained = Math.round(o.value * mult);
         this.scoreExact += o.value * mult;
+        const p = this.tally.points;
+        if (o.chime?.kind === "block") p.blocks += o.value * mult;
+        else if (o.chime?.kind === "whale") p.whales += o.value * mult;
+        else if (o.post) p.posts += o.value * mult;
+        else p.coins += o.value * mult;
         this.state.score = Math.floor(this.scoreExact);
         this.flash(0x6cff8a);
         if (o.special) this.floatPoints(o.gfx.position.x, o.gfx.position.y, `+${gained}`);
-        if (o.post) this.onPost?.(o.post);
+        if (o.post) this.onPost?.(o.post, gained);
+        if (o.chime?.kind === "block") sound.blockCoin(o.chime.ops);
+        else if (o.chime?.kind === "whale") sound.whale();
+        else if (o.post) sound.post();
+        else sound.coin();
       }
     } else if (this.shieldReady && this.shieldCd) {
       // Free-play shield perk: absorb the hit and start recharging
       this.shieldReady = false; this.shieldTimer = this.shieldCd;
       this.flash(0x8fe6ff);
       this.floatPoints(this.charX, this.charY - this.sy * 0.6, "shield!");
+      sound.shield();
     } else {
       this.state.lives -= 1;
       this.flash(0xff5a5a);
+      sound.hit();
       if (this.state.lives <= 0) this.gameOver();
     }
     this.syncHud();
@@ -826,6 +852,7 @@ export class RunnerEngine {
 
   private gameOver() {
     this.state.over = true;
+    sound.gameOver(); // stops the music and plays the closing phrase
     const { width, height } = this.spec.world;
     this.overlay = new Container();
     const dim = new Graphics().rect(0, 0, width, height).fill({ color: 0x000000, alpha: 0.6 });

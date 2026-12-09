@@ -66,9 +66,10 @@ games of chance for money — ever.
 | Idea | Status | Notes |
 |---|---|---|
 | **Live block feed + witness avatars** | ✅ | The world is driven by real Hive activity. |
-| **Posts as billboards + collectible post-coins** | ✅ | Discovery toast opens the real post on peakd. |
+| **Posts as billboards + collectible post-coins** | ✅ | Collecting one shows a post card with the post's real content and stats; opens on PeakD by click, tap or Enter. |
 | **Official Hive logo + on-chain-city visuals** | ✅ | Rendered from the brand SVG. |
-| **Make the on-chain data legible** | 📋 | The world already *is* real Hive activity, but a new player reads it as decoration. Show a short receipt on pickup (`Block #112,144,098 · @good-karma · 212 ops`) so a bigger coin visibly means a busier block; give the run card links for the run's biggest block, biggest transfer and witnesses passed (post-coins already link to peakd, blocks/witnesses/transfers don't); let guests pick interests so billboards pull from matching communities instead of random posts. *Raised by Adem, day 1 — he was served an insurance ad.* This is what turns the game from a runner with Hive graphics into a window into Hive. |
+| **Run report + Reading list** | ✅ | Game over shows where the score came from, the real blocks carried (linked to a block explorer), and the posts found; collected posts are kept in a 📚 Reading list. *Adem's idea.* |
+| **Make the on-chain data legible** | 📋 | The world already *is* real Hive activity, but a new player reads it as decoration. Show a short receipt on pickup (`Block #112,144,098 · @good-karma · 212 ops`) so a bigger coin visibly means a busier block; give the run card links for the run's biggest block, biggest transfer and witnesses passed (post-coins already link to peakd, blocks/witnesses/transfers don't); let guests pick interests so billboards pull from matching communities instead of random posts. *Raised by Adem, day 1 — he was served an insurance ad.* This is what turns the game from a runner with Hive graphics into a window into Hive. **Partly built:** post-coins show a post card with the real post, and the run report links the run's block range and counts its ops and witnesses. |
 | **Witness-support / DHF quests** | 💡 | Optional quests that nudge engagement with the ecosystem (e.g. explore a witness's page) — informational, never vote-buying. |
 | **On-chain achievements as NFTs** | 💡 | Mint milestone badges as Hive-Engine NFTs (status + tradability). |
 
@@ -81,7 +82,7 @@ games of chance for money — ever.
 | **Self-hosted CORS image proxy** | ✅ | Avatars come from `usermedia.actifit.io/hive-avatar/<account>` (actifit/image-hoster #5) instead of `wsrv.nl`. |
 | **HAF-based indexer** | 💡 | If score volume outgrows block-streaming in an Action, move to a HAF app / small service; add all-time aggregates. |
 | **Server-side score validation / anti-cheat** | 💡 | Scores are currently self-reported (signed, but not gameplay-verified). For real prizes, add replay/seed verification or a trusted scoring path. |
-| **Sound & music** | 💡 | Chiptune SFX/music (spec already carries an `audioTheme`). Idea from Adem: pitch or weight each block coin's sound by the block's op count, so you can *hear* how busy the chain is. |
+| **Sound & music** | ✅ | Synthesised chiptune SFX + music (`src/audio/`), voiced by the spec's `audioTheme`, persistent mute (button or `M`), no audio files. Adem's idea is built: each block's tick and block-coin chime are pitched by its op count on a pentatonic scale, and the music's hi-hats follow how busy the chain is. |
 
 ---
 

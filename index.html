@@ -98,17 +98,18 @@
           max-width: 1800px; margin: 0 auto; padding: 10px 20px; }
         .brandline  { grid-column: 1 / -1; grid-row: 1; }
         .sub        { grid-column: 1 / -1; grid-row: 2; }
-        #stage-host { grid-column: 1; grid-row: 3 / span 6; align-self: start; }
+        #stage-host { grid-column: 1; grid-row: 3 / span 7; align-self: start; }
         .hive-bar   { grid-column: 2; grid-row: 3; flex-wrap: wrap; justify-content: flex-start; }
         .ctrl-row   { grid-column: 2; grid-row: 4; }
         .mode-row   { grid-column: 2; grid-row: 5; flex-wrap: wrap; }
         #quests     { grid-column: 2; grid-row: 6; }
         #wardrobe   { grid-column: 2; grid-row: 7; }
         #contest    { grid-column: 2; grid-row: 8; }
-        .hint       { grid-column: 1 / -1; grid-row: 9; text-align: center; }
-        #panel      { grid-column: 2; grid-row: 10; }
+        #reading    { grid-column: 2; grid-row: 9; }
+        .hint       { grid-column: 1 / -1; grid-row: 10; text-align: center; }
+        #panel      { grid-column: 2; grid-row: 11; }
         /* the sidebar fills its column rather than sitting at a centred content width */
-        .hive-bar, .ctrl-row, .mode-row, #quests, #wardrobe, #contest {
+        .hive-bar, .ctrl-row, .mode-row, #quests, #wardrobe, #contest, #reading {
           width: 100%; max-width: none; box-sizing: border-box; margin: 0; }
         /* the cards can breathe now that they are not competing with the stage for height */
         #wardrobe-grid { max-height: 320px; }
@@ -119,7 +120,7 @@
       @media (orientation: landscape) and (max-height: 520px) {
         body.playing { --stage-h: calc(100dvh - 58px); }
         body.playing h1, body.playing .sub, body.playing .hive-bar, body.playing .mode-row,
-        body.playing #quests, body.playing #wardrobe, body.playing #contest, body.playing .hint { display: none; }
+        body.playing #quests, body.playing #wardrobe, body.playing #contest, body.playing #reading, body.playing .hint { display: none; }
         body.playing #app { padding-top: 4px; gap: 4px; }
       }
       #playagain { position: absolute; left: 50%; top: 60%; transform: translate(-50%, -50%);
@@ -153,16 +154,113 @@
       #mode-note { font-size: 11px; }
       #toast { position: fixed; left: 50%; transform: translateX(-50%); top: 16px; background: #10261c; color: #8dff9e; border: 1px solid #2a5; padding: 9px 16px; border-radius: 10px; font-size: 13px; z-index: 50; opacity: 0; pointer-events: none; transition: opacity .3s; }
       #toast.show { opacity: 1; }
-      /* post-coin pickup: a clickable "you found a Hive post" toast (purple, matches the post-coins) */
-      #post-toast { position: fixed; left: 50%; transform: translateX(-50%); top: 54px; display: none; align-items: center; gap: 9px;
-        width: min(430px, 92vw); box-sizing: border-box; background: #1b1030; color: #f2e9ff; border: 1px solid #c86bff;
-        padding: 7px 12px 7px 8px; border-radius: 999px; font-size: 13px; z-index: 55; text-decoration: none;
-        box-shadow: 0 6px 22px #0009; opacity: 0; transition: opacity .25s; }
-      #post-toast.show { display: flex; opacity: 1; }
-      #post-toast img { width: 28px; height: 28px; border-radius: 50%; background: #322; object-fit: cover; flex: none; border: 1px solid #c86bff88; }
-      #post-toast .pt-txt { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-      #post-toast .pt-name { font-weight: 800; color: #d9b6ff; }
-      #post-toast .pt-go { flex: none; font-weight: 800; color: #b98cff; font-size: 12px; }
+      /* post-coin pickup: a card with the real post (who, what, how it's doing, what it gave you).
+         Open it with a click, a tap or Enter; the bar along the bottom shows how long it stays,
+         and stops while you point at it or focus it. Purple matches the post-coins. */
+      #post-card { position: absolute; left: 50%; top: 34px; transform: translate(-50%, -8px); width: min(460px, calc(100% - 16px));
+        box-sizing: border-box; background: #1b1030f2; color: #f2e9ff; border: 2px solid #c86bff; border-radius: 14px;
+        z-index: 55; overflow: hidden; box-shadow: 0 10px 30px #000a, 0 0 0 4px #c86bff22;
+        opacity: 0; visibility: hidden; transition: opacity .2s, transform .2s, visibility .2s; }
+      #post-card.show { opacity: 1; visibility: visible; transform: translate(-50%, 0); }
+      #pc-link { display: grid; grid-template-columns: 60px 1fr; gap: 3px 12px; padding: 10px 40px 12px 10px;
+        color: inherit; text-decoration: none; touch-action: manipulation; border-radius: 12px; }
+      #pc-img { grid-row: 1 / span 4; width: 60px; height: 60px; border-radius: 10px; object-fit: cover; background: #322; }
+      #post-card .pc-who { font-size: 12px; font-weight: 700; color: #d9b6ff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      #post-card .pc-title { font-size: 15px; font-weight: 800; line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+      #post-card .pc-excerpt { font-size: 12px; line-height: 1.35; color: #cbb9e6; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+      #post-card .pc-stats { font-size: 12px; color: #b9a6d6; }
+      #post-card .pc-foot { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
+      #post-card .pc-gain { font-size: 13px; font-weight: 800; color: #8dff9e; }
+      #post-card .pc-gain small { font-weight: 600; color: #b9a6d6; }
+      #post-card .pc-cta { flex: none; display: inline-flex; align-items: center; min-height: 34px; padding: 0 14px; border-radius: 999px;
+        background: #c86bff; color: #1b1030; font-size: 13px; font-weight: 800; }
+      #post-card .pc-touch { display: none; }
+      @media (pointer: coarse) { #post-card .pc-key { display: none; } #post-card .pc-touch { display: inline; } }
+      /* small screens: a shorter card, so it covers less of the game */
+      @media (max-width: 560px) { #post-card .pc-excerpt { display: none; } #pc-link { grid-template-columns: 46px 1fr; padding: 8px 38px 10px 8px; }
+        #pc-img { width: 46px; height: 46px; grid-row: 1 / span 3; } #post-card .pc-title { font-size: 14px; -webkit-line-clamp: 1; } }
+      #pc-close { position: absolute; top: 6px; right: 6px; width: 32px; height: 32px; padding: 0; border-radius: 50%;
+        background: transparent; color: #d9b6ff; font-size: 16px; }
+      #pc-timer { position: absolute; left: 0; bottom: 0; width: 100%; height: 3px; background: #c86bff; transform-origin: left; }
+      #post-card.show #pc-timer { animation: pc-countdown var(--pc-ms, 8000ms) linear forwards; }
+      #post-card:hover #pc-timer, #post-card:focus-within #pc-timer, #post-card.hold #pc-timer { animation-play-state: paused; }
+      @keyframes pc-countdown { to { transform: scaleX(0); } }
+      /* keyboard users: a clear, high-contrast ring on whatever has focus */
+      :where(a, button, input, select, summary, [tabindex]):focus-visible { outline: 3px solid #ffd23f; outline-offset: 2px; }
+      #pc-link:focus-visible { outline-offset: -5px; }
+      /* run report — the game-over screen over the stage: score by source, the real chain
+         you carried, the posts you found, and what to do next */
+      #run-report { position: absolute; left: 50%; top: 8px; bottom: 8px; transform: translateX(-50%); width: min(560px, calc(100% - 16px));
+        display: none; flex-direction: column; z-index: 25; box-sizing: border-box; overflow: hidden; font-size: 13px;
+        background: #120d1ef7; color: #ece8f6; border: 1px solid #3a2f55; border-radius: 14px; box-shadow: 0 12px 40px #000c; }
+      #run-report.show { display: flex; animation: rrIn .25s ease-out; }
+      @keyframes rrIn { from { opacity: 0; transform: translate(-50%, 10px); } }
+      .rr-scroll { flex: 1; overflow-y: auto; padding: 14px 16px 8px; }
+      .rr-head { text-align: center; }
+      .rr-head h2 { margin: 0; font-size: 11px; letter-spacing: 2px; text-transform: uppercase; color: #ff8a99; }
+      .rr-score { font-size: 38px; font-weight: 900; line-height: 1.1; color: #fff; }
+      .rr-score small { font-size: 14px; font-weight: 700; color: #b9a6d6; }
+      .rr-sub { color: #cbc3dc; }
+      .rr-best { margin-top: 4px; font-weight: 800; color: #ffd76a; }
+      .rr-muted { margin: 4px 0 0; color: #8f88a3; }
+      .rr-sec { margin-top: 12px; }
+      .rr-sec h3 { margin: 0 0 6px; font-size: 11px; letter-spacing: 1px; text-transform: uppercase; color: #9a93ae; }
+      .rr-bar { display: flex; gap: 2px; height: 10px; border-radius: 6px; overflow: hidden; background: #23233a; }
+      .rr-legend { list-style: none; margin: 7px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 12px; }
+      .rr-legend li { display: flex; align-items: center; gap: 5px; }
+      .rr-legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; }
+      .rr-legend b, .rr-chain b { color: #fff; }
+      .rr-chain { margin: 0; line-height: 1.45; color: #cbc3dc; }
+      .rr-chain a { color: #9fd3ff; }
+      .rr-posts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; }
+      .rr-posts a { display: flex; align-items: center; gap: 9px; padding: 6px 8px; border-radius: 9px; background: #1d1630;
+        border: 1px solid #3a2a5a; color: inherit; text-decoration: none; }
+      .rr-posts a:hover { border-color: #c86bff; }
+      .rr-posts img { width: 30px; height: 30px; border-radius: 50%; object-fit: cover; background: #322; flex: none; }
+      .rr-ptxt { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+      .rr-ptitle { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .rr-pby { font-size: 11px; color: #a99cc4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .rr-go { flex: none; font-size: 12px; font-weight: 800; color: #d9b6ff; }
+      .rr-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 10px; padding: 10px 16px 12px;
+        border-top: 1px solid #2c2540; background: #120d1e; }
+      .rr-again { padding: 9px 22px; border-radius: 10px; font-size: 15px; font-weight: 800; }
+      .rr-contest { padding: 9px 16px; border-radius: 10px; font-weight: 800; background: #ffd76a; color: #2a1c00; }
+      .rr-note { flex-basis: 100%; text-align: center; font-size: 11px; color: #8f88a3; }
+      .rr-close { position: absolute; top: 8px; right: 8px; width: 32px; height: 32px; padding: 0; border-radius: 50%;
+        background: transparent; color: #9a93ae; font-size: 16px; }
+      .rr-close:hover { color: #fff; }
+      /* phones: the stage is too small to hold the report, so it becomes a full-screen sheet */
+      @media (max-width: 560px) {
+        #run-report { position: fixed; inset: 0; width: auto; transform: none; border: 0; border-radius: 0; z-index: 60; font-size: 14px; background: #120d1e; }
+        #run-report.show { animation-name: rrInSheet; }
+        .rr-scroll { padding: 22px 16px 10px; }
+        .rr-foot { padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); }
+      }
+      @keyframes rrInSheet { from { opacity: 0; transform: translateY(14px); } }
+      /* reading list — posts collected in runs, kept to read later */
+      #reading { width: min(460px, 94vw); background: #14141f; border: 1px solid #262633; border-radius: 10px; font-size: 12px; }
+      #reading-toggle { width: 100%; background: none; color: inherit; font: inherit; border: 0; border-radius: 10px; text-align: left; }
+      #reading .contest-head b { color: #d9b6ff; }
+      #reading-count { color: #b9a6d6; }
+      #reading-caret { color: #7a7a92; transition: transform .15s; }
+      #reading.open #reading-caret { transform: rotate(90deg); }
+      #reading-body { display: none; padding: 0 10px 10px; }
+      #reading.open #reading-body { display: block; }
+      #reading-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 260px; overflow-y: auto; }
+      .rl-item { display: flex; align-items: center; gap: 6px; }
+      .rl-link { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 7px;
+        background: #1b1b28; color: inherit; text-decoration: none; }
+      .rl-link:hover { background: #241d36; }
+      .rl-link img { width: 24px; height: 24px; border-radius: 50%; object-fit: cover; background: #222; flex: none; }
+      .rl-txt { min-width: 0; display: flex; flex-direction: column; }
+      .rl-title { font-weight: 700; color: #ece8f6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .rl-by { font-size: 11px; color: #8f88a3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .rl-item.read .rl-title { font-weight: 600; color: #8f88a3; }
+      .rl-x { flex: none; width: 26px; height: 26px; padding: 0; border-radius: 50%; background: transparent; color: #8f88a3; }
+      .rl-x:hover { color: #ff8a99; }
+      .rl-empty { padding: 6px 2px; color: #8a8aa0; }
+      #reading-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 7px; color: #8a8aa0; }
+      #reading-clear { padding: 2px 6px; font-size: 11px; background: transparent; color: #8a8aa0; text-decoration: underline; }
       /* weekly contest — collapsible so it never eats the game's viewport space */
       #contest { width: min(460px, 94vw); background: #14141f; border: 1px solid #262633; border-radius: 10px; font-size: 12px; }
       .contest-head { display: flex; align-items: center; gap: 8px; padding: 7px 10px; cursor: pointer; user-select: none; }
@@ -249,6 +347,7 @@
         <button id="start-btn">▶ Start</button>
         <button id="pause-btn" class="ghost" disabled>⏸ Pause</button>
         <button id="restart-scene" class="ghost" title="Rebuild the scene — preview equipped items">↻ Restart</button>
+        <button id="mute-btn" class="ghost" aria-pressed="false" title="Sound on/off (M)">🔊 Sound on</button>
       </div>
       <div class="mode-row">
         <button id="mode-ranked" class="modebtn active" title="Fair run — trail perks off, score counts for the weekly contest">🏆 Ranked</button>
@@ -257,6 +356,14 @@
       </div>
       <div id="stage-host">
         <button id="playagain">↻ Play again</button>
+        <!-- collected post: sits on the game's sky, under the HUD, so it never covers the page controls -->
+        <!-- game over: the run report (rendered by src/report/runReport.ts) -->
+        <div id="run-report" role="region" aria-label="Run report"></div>
+        <div id="post-card" aria-live="polite" aria-atomic="true">
+          <a id="pc-link" target="_blank" rel="noopener noreferrer"></a>
+          <button id="pc-close" type="button" aria-label="Dismiss post (Esc)" title="Dismiss (Esc)">✕</button>
+          <div id="pc-timer"></div>
+        </div>
       </div>
       <div id="quests">
         <div class="contest-head" id="quests-toggle">
@@ -300,6 +407,18 @@
           <div id="contest-note"></div>
         </div>
       </div>
+      <div id="reading">
+        <button type="button" class="contest-head" id="reading-toggle" aria-expanded="false" aria-controls="reading-body">
+          <span>📚 <b>Reading list</b></span>
+          <span class="grow"></span>
+          <span id="reading-count"></span>
+          <span id="reading-caret">▸</span>
+        </button>
+        <div id="reading-body">
+          <ul id="reading-list"></ul>
+          <div id="reading-foot"><span>Posts you grab in a run land here (this browser only).</span><button type="button" id="reading-clear">Clear all</button></div>
+        </div>
+      </div>
       <p class="hint" id="hint"></p>
       <div id="panel">
         <h2>Hive energy (live)</h2>
@@ -335,7 +454,6 @@
       </div>
     </div>
     <div id="toast"></div>
-    <a id="post-toast" target="_blank" rel="noopener noreferrer"></a>
     <div id="intro" class="intro-back" style="display:none">
       <div class="intro-card">
         <span class="intro-watermark" aria-hidden="true"><svg viewBox="0 0 220 190"><path d="M157.27,107.26a1,1,0,0,1,.82,1.42l-46.75,80.85a1,1,0,0,1-.82.47H81.94a.94.94,0,0,1-.81-1.42l46.75-80.85a.94.94,0,0,1,.81-.47ZM129.48,84.09a1,1,0,0,1-.82-.47L81.13,1.42A.94.94,0,0,1,81.94,0h28.58a1,1,0,0,1,.82.47l47.53,82.2a.94.94,0,0,1-.81,1.42Z"/><path d="M135.13,1.42A.94.94,0,0,1,136,0h28.62a.93.93,0,0,1,.81.47l54.49,94.06a.93.93,0,0,1,0,.94l-54.49,94.06a.93.93,0,0,1-.81.47H136a.94.94,0,0,1-.82-1.42L189.34,95Zm-23.26,93.1a1,1,0,0,1,0,1L57.13,189.53a1,1,0,0,1-1.65,0L.13,95.48a1,1,0,0,1,0-1L54.87.47a1,1,0,0,1,1.65,0Z"/></svg></span>

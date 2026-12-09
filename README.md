@@ -62,8 +62,17 @@ scheduled GitHub Action that indexes scores. No gambling — every reward is ski
 ### 📝 Posts in the game
 - **Billboards** — real freshly-published Hive posts drift by as background signposts (author avatar +
   title). Once you log in, the source switches to **posts from accounts you follow**.
-- **Post-coins** — collectible coins carrying a real post; grabbing one pops a **clickable discovery
-  toast** that opens the post on peakd (the game auto-pauses so you don't die while reading).
+- **Post-coins** — collectible coins carrying a real post, labelled with its author. Grabbing one shows a
+  **post card**: picture, author and community, title, opening lines, votes, comments, rewards, reading
+  time, and the points it gave you. Open it with a **click, a tap or Enter** (Esc dismisses); the run
+  pauses while you read. The card stays 8 s, and its countdown stops while you point at it or focus it.
+- **Keyboard-friendly**: every control shows a clear focus ring.
+- **Run report** at game over: the score **split by where it came from** (distance, block coins, posts,
+  whale coins, coins), **the real chain you carried** (block range linked to a block explorer, operations,
+  witnesses), **the posts you found**, your level name, XP and personal best, and what to do next (play
+  again with Enter, or enter the weekly contest). A full-screen sheet on phones.
+- **📚 Reading list**: every post you collect is saved (in this browser) to read after the run, marked
+  read once opened, removable one by one.
 
 ### 🏁 Social & competition
 - **In-world ghost racers** — translucent rival runners race **on the track beside you**, driven by
@@ -95,6 +104,17 @@ scheduled GitHub Action that indexes scores. No gambling — every reward is ski
   delivered), with a shoulder strap and running animation.
 - The **official Hive logo** (rendered from its brand SVG, tinted/scaled) appears on the parcel, the
   pickup coins, drifting in the background, and as a "HIVE" watermark.
+
+### 🔊 Sound — you can hear the chain
+- **Everything is synthesised in the browser** (Web Audio API): no audio files to download, so sound
+  can never delay the first frame. Audio starts on the player's first tap or key press.
+- **Chain sonification** — each new Hive block plays a soft tick, and a block coin chimes when
+  collected, both **pitched by the block's op count** on a pentatonic scale (busier block = higher
+  note; 100+ ops adds a fifth). A big transfer's golden coin plays a deep gong.
+- **Chiptune music** whose tempo rises with the level and whose hi-hats get busier when the chain is.
+- Cues for jump, coin, post-coin, heart, shield, hit, level-up and game over.
+- **🔊/🔇 button (or `M`)**, remembered across reloads. Audio pauses with the game and while the tab
+  is hidden. Each game's spec `world.audioTheme` picks its voice: `chiptune`, `arcade`, `calm` or `none`.
 
 ---
 
@@ -173,6 +193,12 @@ src/
     hiveLogo.ts           official Hive logo, rendered from brand SVG (tintable/scalable)
     avatar.ts             witness/author avatars via CORS image proxy
     hooks.ts              maps activity → gameplay modifiers
+  audio/
+    sound.ts              synthesised SFX + music loop, mute, audioTheme voices (no audio files)
+    scale.ts              chain sonification: block op count → pentatonic note
+  report/
+    runReport.ts          the game-over run report (score by source, chain carried, posts found)
+    readingList.ts        posts collected in runs, kept to read later (localStorage)
   activity/mockActivity.ts  hybrid energy formula (+ guest/dev fallback inputs)
   hive/
     HiveFeed.ts           live head-block poller + op parser

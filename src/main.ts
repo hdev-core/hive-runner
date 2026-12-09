@@ -4,7 +4,7 @@ import { runnerDash } from "./specs/runnerDash.ts";
 import { makeActivity, type ActivityInputs } from "./activity/mockActivity.ts";
 import { applyHooks } from "./runtime/hooks.ts";
 import { createEngine, type ArchetypeEngine } from "./runtime/createEngine.ts";
-import type { RaceGhost } from "./runtime/RunnerEngine.ts";
+import { levelArc, type RaceGhost } from "./runtime/RunnerEngine.ts";
 import type { EngineState } from "./runtime/FallingEngine.ts";
 import { HiveFeed } from "./hive/HiveFeed.ts";
 import { PostFeed, type HivePost } from "./hive/PostFeed.ts";
@@ -15,6 +15,9 @@ import { CONTEST, weekId, msUntilWeekEnd, formatCountdown, type LeaderboardFile 
 import { markPlayed, recordRun, getStreak, getQuests, getDailyBonusLives } from "./daily.ts";
 import { resolveCosmetics, applyRun, getLevelInfo, ownedIds, getEquipped, equip, getMilestones } from "./cosmetics/progression.ts";
 import { byType, byId, unlockLabel, perkLabel, TYPES, type CosmeticType } from "./cosmetics/catalog.ts";
+import { sound } from "./audio/sound.ts";
+import { savePost, getReadingList, markRead, removePost, clearReadingList, postKey, postUrl } from "./report/readingList.ts";
+import { renderRunReport, hideRunReport } from "./report/runReport.ts";
 
 const $ = (id: string) => document.getElementById(id)!;
 
@@ -77,6 +80,7 @@ const postScoreBtn = $("post-score") as HTMLButtonElement;
 const overlayBtn = $("playagain") as HTMLButtonElement; // contextual: Start / Resume / Play again
 const startBtn = $("start-btn") as HTMLButtonElement;
 const pauseBtn = $("pause-btn") as HTMLButtonElement;
+const muteBtn = $("mute-btn") as HTMLButtonElement;
 const modeRanked = $("mode-ranked") as HTMLButtonElement;
 const modeFree = $("mode-free") as HTMLButtonElement;
 const modeNote = $("mode-note");
@@ -266,6 +270,7 @@ renderQuests();
 let hiveAccount = "";
 let realEnergy: ActivityInputs | null = null; // live on-chain energy inputs when logged in
 let postCoinsThisRun = 0; // for the "collect N post-coins" daily quest
+let runPosts: HivePost[] = []; // the posts collected this run, for the run report
 // The run in progress: who started it and when (wall clock + chain head), fixed at run start.
 interface RunStart { account: string; ranked: boolean; startTs: number; startBlock: number; }
 // A finished run waiting to be posted. It survives restarts, equips and mode changes, and is only
@@ -296,28 +301,114 @@ $("intro-begin").addEventListener("click", hideIntro);
 $("story-btn").addEventListener("click", showIntro);
 if (!localStorage.getItem("hiverunner_intro") || new URLSearchParams(location.search).get("intro") === "1") showIntro();
 
-// Post-coin pickup → a distinct, clickable "you discovered a Hive post" toast.
-// Clicking opens the real post on peakd in a new tab (content-discovery while you run).
-const postToast = $("post-toast") as HTMLAnchorElement;
-let postToastTimer: number | undefined;
-function showPostToast(post: HivePost) {
+// Post-coin pickup → a card with the real post: who wrote it, what it says, how it's doing on
+// Hive, and what grabbing it gave you. Open it with a click, a tap or Enter; Esc or ✕ dismisses.
+// It stays 8 s (the bar along the bottom), and the countdown stops while you point at it,
+// focus it, or the run is paused.
+const postCard = $("post-card");
+const pcLink = $("pc-link") as HTMLAnchorElement;
+const pcClose = $("pc-close") as HTMLButtonElement;
+const POST_CARD_MS = 8000;
+const postCardOpen = () => postCard.classList.contains("show");
+let cardPost: HivePost | null = null;
+const hidePostCard = () => postCard.classList.remove("show");
+function showPostCard(post: HivePost, points = 0) {
   postCoinsThisRun++; // a post-coin was just collected (drives a daily quest)
   const author = isAccountName(post.author) ? post.author : "";
-  postToast.href = author
+  if (author) { cardPost = post; runPosts.push(post); savePost(post); renderReadingList(); } // kept to read after the run
+  pcLink.href = author
     ? `https://peakd.com/@${author}` + (post.permlink ? "/" + encodeURIComponent(post.permlink) : "")
     : "https://peakd.com";
-  const img = el("img", ""); img.src = avatarUrl(author); img.alt = "";
-  const txt = el("span", "pt-txt");
-  txt.append("📝 ", el("span", "pt-name", "@" + author), " · " + post.title);
-  postToast.replaceChildren(img, txt, el("span", "pt-go", "open ↗"));
-  postToast.classList.add("show");
-  clearTimeout(postToastTimer);
-  postToastTimer = window.setTimeout(() => postToast.classList.remove("show"), 4000);
+  // the post's own picture (through Hive's image proxy), else the author's avatar
+  const img = el("img", ""); img.id = "pc-img"; img.alt = "";
+  img.addEventListener("error", () => { img.src = avatarUrl(author); }, { once: true });
+  img.src = post.image ? `https://images.hive.blog/120x120/${post.image}` : avatarUrl(author);
+  const source = postFeed.isPersonal ? "Your feed" : "Fresh on Hive";
+  const who = el("span", "pc-who", `📝 ${source} · @${author}` + (post.community ? ` · ${post.community}` : ""));
+  const stats = [
+    post.votes ? `👍 ${post.votes}` : "",
+    post.comments ? `💬 ${post.comments}` : "",
+    post.payout && post.payout >= 0.01 ? `💰 $${post.payout.toFixed(2)}` : "",
+    post.minutes ? `⏱ ${post.minutes} min read` : "",
+  ].filter(Boolean).join("  ·  ") || "Just posted: be one of the first readers";
+  const gain = el("span", "pc-gain", points ? `+${points} pts ` : "");
+  gain.append(el("small", "", `· #${postCoinsThisRun} this run · saved to 📚`));
+  const cta = el("span", "pc-cta");
+  cta.append(el("span", "pc-key", "Read · Enter ↵"), el("span", "pc-touch", "Tap to read"));
+  const foot = el("span", "pc-foot");
+  foot.append(gain, cta);
+  const body = post.excerpt ? [el("span", "pc-excerpt", post.excerpt)] : [];
+  pcLink.replaceChildren(img, who, el("span", "pc-title", post.title), ...body, el("span", "pc-stats", stats), foot);
+  pcLink.title = "Opens on PeakD in a new tab; the run pauses while you read";
+  // restart the countdown bar; when it runs out, the card hides
+  postCard.style.setProperty("--pc-ms", `${POST_CARD_MS}ms`);
+  postCard.classList.remove("show");
+  void postCard.offsetWidth;
+  postCard.classList.add("show");
 }
-// Opening a post steals focus — auto-pause a running game so the player doesn't die while reading.
-$("post-toast").addEventListener("click", () => {
+// Opening a post steals focus: pause a running game so the player doesn't lose a life reading.
+function onPostOpened() {
   if (started && !paused && !lastGameOver) togglePause();
+  pcLink.querySelector(".pc-cta")?.replaceChildren("Opened ✓");
+  if (cardPost) postOpened(cardPost);
+}
+// A post opened from the card, the run report or the Reading list counts as read.
+function postOpened(p: HivePost) {
+  markRead(postKey(p));
+  setTimeout(renderReadingList, 0); // after the click has opened the link
+}
+
+// --- Reading list: posts collected in runs, kept to read later ----------------------------
+const readingEl = $("reading");
+const readingToggle = $("reading-toggle");
+const readingListEl = $("reading-list");
+const readingClear = $("reading-clear") as HTMLButtonElement;
+readingToggle.addEventListener("click", () => {
+  readingToggle.setAttribute("aria-expanded", String(readingEl.classList.toggle("open")));
 });
+readingClear.addEventListener("click", () => { clearReadingList(); renderReadingList(); });
+function ago(ts: number): string {
+  const m = Math.round((Date.now() - ts) / 60000);
+  return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`;
+}
+function renderReadingList() {
+  const list = getReadingList().filter((p) => isAccountName(p.author));
+  const unread = list.filter((p) => !p.read).length;
+  $("reading-count").textContent = !list.length ? "empty" : unread ? `${unread} unread` : `${list.length} read`;
+  readingClear.hidden = !list.length;
+  if (!list.length) {
+    readingListEl.replaceChildren(el("li", "rl-empty", "Grab the purple 📝 coins in a run: each one is a real Hive post, saved here to read later."));
+    return;
+  }
+  readingListEl.replaceChildren(...list.map((p) => {
+    const li = el("li", p.read ? "rl-item read" : "rl-item");
+    const a = el("a", "rl-link");
+    a.href = postUrl(p); a.target = "_blank"; a.rel = "noopener noreferrer";
+    const img = el("img", ""); img.src = avatarUrl(p.author); img.alt = ""; img.loading = "lazy";
+    const txt = el("span", "rl-txt");
+    txt.append(el("span", "rl-title", p.title),
+      el("span", "rl-by", `@${p.author}${p.community ? " · " + p.community : ""} · ${ago(p.savedAt)}${p.read ? " · ✓ read" : ""}`));
+    a.append(img, txt);
+    a.addEventListener("click", () => postOpened(p));
+    const x = el("button", "rl-x", "✕");
+    x.type = "button"; x.title = "Remove"; x.setAttribute("aria-label", `Remove "${p.title}"`);
+    x.addEventListener("click", () => { removePost(postKey(p)); renderReadingList(); });
+    li.append(a, x);
+    return li;
+  }));
+}
+renderReadingList();
+
+// --- Run report: shown over the stage when a run ends -------------------------------------
+const runReportEl = $("run-report");
+// Closing the report leaves the finished scene with the usual "Play again" button.
+function closeRunReport() {
+  hideRunReport(runReportEl);
+  if (lastGameOver) setOverlay("playagain");
+}
+pcLink.addEventListener("click", onPostOpened);
+pcClose.addEventListener("click", hidePostCard);
+$("pc-timer").addEventListener("animationend", hidePostCard);
 // Postable = a finished Ranked run that was started while this same account was loaded.
 function postBlocker(): string {
   const r = finishedRun;
@@ -364,23 +455,33 @@ function updatePauseBtn() {
   document.body.classList.toggle("playing", started && !lastGameOver && !paused);
   pauseBtn.disabled = !started || lastGameOver;
   pauseBtn.textContent = paused ? "▶ Resume" : "⏸ Pause";
+  postCard.classList.toggle("hold", paused); // a collected post waits while the run is paused
 }
 function markRunStart() {
   runStart = { account: hiveAccount, ranked: mode === "ranked", startTs: Math.floor(Date.now() / 1000), startBlock: hiveFeed.blockNum || 0 };
 }
 function beginPlay() {
   started = true; paused = false; setOverlay("none"); updatePauseBtn();
+  sound.startMusic();
   markRunStart();
   const { streak, increased } = markPlayed(); // count today's play toward the streak
   if (increased) { showToast(`🔥 ${streak}-day streak!`); renderQuests(); }
 }
-function resumePlay() { paused = false; setOverlay("none"); updatePauseBtn(); }
+function resumePlay() { paused = false; setOverlay("none"); updatePauseBtn(); sound.resumeMusic(); }
 function togglePause() {
   if (!started || lastGameOver) return;
   paused = !paused;
   setOverlay(paused ? "resume" : "none");
   updatePauseBtn();
+  if (paused) sound.pauseMusic(); else sound.resumeMusic();
 }
+
+// Sound on/off, remembered across reloads. The M key does the same.
+function renderMute() {
+  muteBtn.textContent = sound.muted ? "🔇 Sound off" : "🔊 Sound on";
+  muteBtn.setAttribute("aria-pressed", String(sound.muted));
+}
+function toggleMute() { sound.toggleMute(); renderMute(); }
 
 // In-world ghost racing: you chase REAL scores rendered as translucent runners on the track —
 // your personal best + the leaderboard rival one rank above you, plus (when a Team is picked)
@@ -598,9 +699,32 @@ async function boot() {
   // dev: force-equip cosmetics for preview/sharing, e.g. ?equip=skin_sky,theme_neon (owned only)
   const eq = qp.get("equip");
   if (eq) for (const id of eq.split(",")) { const c = byId(id.trim()); if (c) equip(c.type, c.id); }
+  // Sound: armed for the first tap/key (nothing loads, so the first frame is never delayed)
+  sound.install();
+  renderMute();
+  muteBtn.addEventListener("click", toggleMute);
+  addEventListener("keydown", (e) => {
+    const t = e.target as HTMLElement | null;
+    const typing = !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
+    if (typing) return;
+    if (e.key === "m" || e.key === "M") toggleMute();
+    // a collected post opens with Enter (new tab, run pauses) and closes with Esc
+    else if (e.key === "Enter" && !e.repeat && postCardOpen() && t !== pcClose) {
+      e.preventDefault();
+      window.open(pcLink.href, "_blank", "noopener,noreferrer");
+      onPostOpened();
+    } else if (e.key === "Escape" && postCardOpen()) hidePostCard();
+    else if (e.key === "Escape" && runReportEl.classList.contains("show")) closeRunReport();
+    // the run report: Enter plays again (unless a link or button in it has focus)
+    else if (e.key === "Enter" && !e.repeat && runReportEl.classList.contains("show") && !(t instanceof Element && t.closest("a, button"))) {
+      e.preventDefault();
+      overlayBtn.click(); // same path as the Play again button, including the just-died tap guard
+    }
+  });
+
   start(false); // set up the flagship game in a "ready" state — press Start to play
   if (qp.get("play") === "1") beginPlay(); // dev: skip the Start overlay
-  if (qp.get("pt") === "1") showPostToast({ author: "yalloveme", permlink: "sample", title: "NOT EVERY CROWN BELONGS TO A KING", community: "Hive" }); // dev: preview the post toast
+  if (qp.get("pt") === "1") showPostCard({ author: "yalloveme", permlink: "sample", title: "NOT EVERY CROWN BELONGS TO A KING", community: "Hive", excerpt: "A short story about power, patience and the people who quietly hold a community together when nobody is watching…", votes: 42, comments: 7, payout: 3.18, minutes: 4 }, 20); // dev: preview the post card
 }
 
 function start(autostart = false) {
@@ -611,7 +735,11 @@ function start(autostart = false) {
   lastGameOver = false;
   paused = false;
   started = autostart;
+  sound.setTheme(currentSpec.world.audioTheme); // each game's spec picks its sound (chiptune, arcade, calm or none)
+  if (autostart) sound.startMusic(); else sound.stopMusic();
   postCoinsThisRun = 0;
+  runPosts = [];
+  hideRunReport(runReportEl);
   if (autostart) markRunStart(); else runStart = null;
   updatePostBtn();
 
@@ -642,7 +770,7 @@ function start(autostart = false) {
   vBasket.textContent = `×${applied.basketWidthFactor}`;
   vScoreMult.textContent = `×${applied.scoreMultiplier}`;
 
-  engine = createEngine(app, applied.effectiveSpec, applied.bonusLives, applied.scoreMultiplier, onState, hiveFeed, postFeed, showPostToast, resolveCosmetics(), computeGhosts(), onGhostPass, onRaceWon, mode === "free");
+  engine = createEngine(app, applied.effectiveSpec, applied.bonusLives, applied.scoreMultiplier, onState, hiveFeed, postFeed, showPostCard, resolveCosmetics(), computeGhosts(), onGhostPass, onRaceWon, mode === "free");
   engine.mount();
 
   setOverlay(autostart ? "none" : "start"); // show "▶ Start" over the ready scene
@@ -660,6 +788,7 @@ function onState(s: EngineState) {
     for (const label of done) showToast(`🎯 Quest complete: ${label}`);
     renderQuests(); // reflect updated progress (not just completions)
     // progression: award XP, surface level-ups + newly-unlocked cosmetics
+    const bestBefore = getMilestones().bestScore; // read before this run updates it
     const prog = applyRun({ score: s.score, level: s.level, postCoins: postCoinsThisRun, streak: getStreak() });
     if (prog.leveledUp) showToast(`⭐ Level ${prog.newLevel}!`);
     for (const c of prog.newlyUnlocked) showToast(`🎁 Unlocked: ${c.name}`);
@@ -667,6 +796,19 @@ function onState(s: EngineState) {
     setOverlay("playagain");
     updatePauseBtn();
     updatePostBtn();
+    // the run report replaces the bare "Play again" button; this run's posts are listed in it
+    hidePostCard();
+    overlayBtn.style.display = "none";
+    renderRunReport(runReportEl, {
+      score: s.score, level: s.level, levelName: s.tally ? levelArc(s.level).name : undefined, seconds: s.elapsed / 1000,
+      bestBefore, xp: prog.xpGained, tally: s.tally, posts: runPosts, personalFeed: postFeed.isPersonal, contestBlocker: postBlocker(),
+    }, {
+      playAgain: () => overlayBtn.click(),
+      close: closeRunReport,
+      enterContest: () => postScoreBtn.click(),
+      openedPost: postOpened,
+      avatar: avatarUrl,
+    });
   }
 }
 
