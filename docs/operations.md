@@ -45,6 +45,10 @@ press of "Run workflow" like a message on an unreliable network, borrowing TCP's
   the last success, not the blocking run, so new runs queueing behind a jam do not restart it. That is
   not counted as a failure.
 - **A lock and a time limit on every GitHub call**, so copies can't pile up.
+- **No press it cannot record.** A press the state file does not remember is a press the next tick
+  sends again — every minute, for as long as the fault lasts. So the state is proved writable first,
+  and if it is not (a full disk, a read-only state directory) the press is withheld and the reason is
+  alerted instead, every tick, until it is fixed.
 - **Keepalive:** a workflow GitHub disabled after 60 days of repo inactivity is switched back on (with
   an alert); one a person disabled is left off.
 
@@ -54,6 +58,8 @@ Install, as an ordinary user (no root):
 # 1. a fine-grained token, only hdev-core/hive-runner, Actions: read and write, nothing else
 install -m 600 /dev/null ~/.hive-runner-indexer.env
 echo 'GH_TOKEN=github_pat_...' > ~/.hive-runner-indexer.env
+# that mode is enforced: the file is sourced, so it is refused unless it is a regular file owned
+# by the cron user with no group or other bits (a root-provisioned secret is refused on ownership)
 
 # 2. check it: every step except the press (it writes no state and no log)
 scripts/indexer-cron.sh --dry-run
@@ -65,7 +71,9 @@ MAILTO=you@example.com
 
 The script wakes every minute but presses only every `HIVE_RUNNER_INTERVAL` seconds (600 by default);
 most minutes it reads one small file and exits without a network call. It prints nothing unless a human
-is needed, so cron's `MAILTO` delivers exactly the alerts (`HIVE_RUNNER_ALERT_CMD` adds another channel).
+is needed, so cron's `MAILTO` delivers exactly the alerts, and `HIVE_RUNNER_ALERT_CMD` gets each of them
+too (it is run without `GH_TOKEN` in its environment). The one thing neither can report is a state
+directory that cannot be created at all: there is nowhere to log it, so it goes to stderr and stops there.
 Its log and state live in `~/.local/state/hive-runner/`; `indexer-cron.sh --status` shows what it has
 learnt. All settings are in the script's header. Tests: `bash scripts/test/indexer-cron.test.sh` (any
 Linux; a pretend GitHub, so no token or network needed).

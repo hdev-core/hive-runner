@@ -7,7 +7,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT="${INDEXER_CRON:-$HERE/../indexer-cron.sh}"   # INDEXER_CRON: test another copy
 PASSED=0; FAILED=0; WORLDS=()
-trap 'rm -rf "${WORLDS[@]}"' EXIT
+trap 'chmod -R u+rwx "${WORLDS[@]}" 2>/dev/null; rm -rf "${WORLDS[@]}"' EXIT
 
 # A fresh world: no state, an active workflow, no runs, a working button, the clock at T.
 world() {
@@ -376,6 +376,7 @@ else
   T=$(st next_due); tick
   check "the press is withheld, because it could not be recorded" is "$(presses)" "$before"
   check "it says so on stderr, where cron mails it" has "$W/err" "cannot write"
+  check "and the write branch is what caught it, not the rename" has "$W/err" "the record could not be written"
   check "and names the directory to look at" has "$W/err" "$W/state"
   check "the tick fails, so cron does not think it went fine" not is "$RC" 0
   later 60; tick
@@ -398,6 +399,97 @@ else
   check "and no longer claims every check passed" not has "$W/out" "every check passed; would press"
   chmod 700 "$W/state"
 fi
+
+world "The env file is checked and sourced through ONE descriptor, so \$PATH cannot substitute another"
+mkdir -p "$W/pathdir"
+echo 'GH_TOKEN=the-real-one' > "$W/myenv"; chmod 600 "$W/myenv"
+printf 'GH_TOKEN=substituted\ntouch "%s/PWNED"\n' "$W" > "$W/pathdir/myenv"; chmod 666 "$W/pathdir/myenv"
+( cd "$W" && env PATH="$W/bin:$W/pathdir:$PATH" FAKE_GH_DIR="$W" HIVE_RUNNER_NOW="$T" \
+    HIVE_RUNNER_ENV=myenv HIVE_RUNNER_STATE_DIR="$W/state" HIVE_RUNNER_CALL_TIMEOUT=2 \
+    "$BASH" "$SCRIPT" > "$W/out" 2> "$W/err" ) || true
+check "a slash-less HIVE_RUNNER_ENV reads the file in the cwd, not the one on \$PATH" test ! -e "$W/PWNED"
+check "and the tick gets on with its work" is "$(presses)" 1
+
+world "A file this user cannot read is refused through fail, not a bare bash error"
+for m in 000 100 200; do
+  chmod "$m" "$W/env"; : > "$W/calls.log"; tick
+  check "mode $m: refused with the remedy named" has "$W/state/indexer.log" "cannot be opened for reading by this user"
+  check "mode $m: and nothing is pressed" is "$(presses)" 0
+  later 600
+done
+chmod 600 "$W/env"
+check "the refusals were counted, so a human is alerted" has "$W/alerts" "failures in a row"
+
+world "Anything that is not a regular file at \$ENV_FILE is named as such, and never opened"
+mkfifo "$W/fifoenv"
+env PATH="$BINPATH" FAKE_GH_DIR="$W" HIVE_RUNNER_NOW="$T" HIVE_RUNNER_ENV="$W/fifoenv" \
+    HIVE_RUNNER_STATE_DIR="$W/state" HIVE_RUNNER_CALL_TIMEOUT=2 \
+    timeout 10 "$BASH" "$SCRIPT" > "$W/out" 2> "$W/err"; RC=$?
+check "a FIFO is refused, and does not hang the tick on open" is "$RC" 1
+check "the message says what is wrong with it" has "$W/state/indexer.log" "is not a regular file"
+check "and nothing is pressed" is "$(presses)" 0
+mkdir -p "$W/direnv"; later 600
+env PATH="$BINPATH" FAKE_GH_DIR="$W" HIVE_RUNNER_NOW="$T" HIVE_RUNNER_ENV="$W/direnv" \
+    HIVE_RUNNER_STATE_DIR="$W/state" HIVE_RUNNER_CALL_TIMEOUT=2 \
+    timeout 10 "$BASH" "$SCRIPT" > "$W/out" 2> "$W/err" || true
+check "a directory is refused the same way" has "$W/state/indexer.log" "is not a regular file"
+
+world "A stale, unwritable state.tmp is cleared, never renamed over the live state"
+cycle 20                                  # a healthy cycle, so there is a real state to protect
+printf 'next_due=1\nfails=9\nsrtt_ms=999000\n' > "$W/state/state.tmp"; chmod 400 "$W/state/state.tmp"
+before=$(presses); T=$(st next_due); tick
+check "the press goes out as normal" is "$(presses)" "$(( before + 1 ))"
+check "the stale record did not become the state" is "$(st fails)" 0
+check "the learnt RTT survived it" is "$(st srtt_ms)" 20000
+check "and no .tmp is left behind" test ! -e "$W/state/state.tmp"
+
+world "An unwritable state on the ACK path says so instead of stalling silently"
+tick                                      # press, so there is something in flight
+id=$(st pending_id); finish "$id" 20 success; later 60
+chmod 500 "$W/state"
+tick
+check "the ACK tick fails loudly" not is "$RC" 0
+check "and cron is told why" has "$W/err" "cannot write"
+chmod 700 "$W/state"
+
+world "The withheld press reaches the operator's own alert channel, not only cron mail"
+cycle 20
+chmod 500 "$W/state"; T=$(st next_due); tick
+check "HIVE_RUNNER_ALERT_CMD is invoked for this fault too" has "$W/alerts" "a press could not be recorded"
+check "and cron's MAILTO gets it as well" has "$W/err" "a press could not be recorded"
+chmod 700 "$W/state"
+
+world "A lock that cannot be created is explained, not left to bash"
+mkdir -p "$W/state"; chmod 500 "$W/state"
+tick
+check "it names the lock file and where to look" has "$W/err" "cannot create the lock file"
+check "and says nothing raw about permissions" not has "$W/err" "Permission denied"
+check "nothing is pressed" is "$(presses)" 0
+chmod 700 "$W/state"
+
+world "A log that cannot be written sends its lines to stderr rather than losing them"
+cycle 20
+chmod 400 "$W/state/indexer.log"; T=$(st next_due); tick
+check "the press still happens" is "$(presses)" 2
+check "and the line nobody could log is on stderr instead" has "$W/err" "sent: pressed 'Run workflow'"
+chmod 600 "$W/state/indexer.log"
+
+world "The state files are never written through a name someone else planted"
+echo "VICTIM" > "$W/victim"
+cycle 20
+ln -sf "$W/victim" "$W/state/state.probe"; ln -sf "$W/victim" "$W/state/state.tmp"
+tick --dry-run
+check "a dry run does not write through the planted .probe" is "$(cat "$W/victim")" "VICTIM"
+later 60; tick
+check "nor does a real press write through the planted .tmp" is "$(cat "$W/victim")" "VICTIM"
+
+world "The alert command is not handed the token"
+echo 'HTTP 401' > "$W/dispatch"
+ALERT_CMD="printenv GH_TOKEN >> '$W/leak'" tick; later 120
+ALERT_CMD="printenv GH_TOKEN >> '$W/leak'" tick; later 240
+ALERT_CMD="printenv GH_TOKEN >> '$W/leak'" tick
+check "the alert fired" has "$W/state/indexer.log" "ALERT: 3 failures in a row"
+check "but GH_TOKEN was not in its environment" test ! -s "$W/leak"
 
 echo
 echo "$PASSED passed, $FAILED failed"

@@ -28,7 +28,7 @@
 #     it), but a press still in flight after 3 hours means the leaderboard is dead: one alert.
 #   - Keepalive: if GitHub switched the workflow off for inactivity, it is switched back on.
 #
-# INSTALL (any always-on Linux box with bash, flock, timeout, cron and gh; no root needed)
+# INSTALL (any always-on Linux box with bash, flock, timeout, stat, env, cron and gh; no root needed)
 #
 #   1. Create a fine-grained token at https://github.com/settings/personal-access-tokens
 #      - Repository access: only hdev-core/hive-runner
@@ -39,7 +39,10 @@
 #        install -m 600 /dev/null ~/.hive-runner-indexer.env
 #        echo 'GH_TOKEN=github_pat_...' > ~/.hive-runner-indexer.env
 #      That mode is enforced, not advised: this file is sourced as code, so the script refuses to
-#      run if it is owned by another user, or if group or others can read or write it.
+#      run unless the file is a regular file owned by THIS user (the one whose crontab runs the
+#      script) with no group or other bits at all. A root-provisioned secret is refused on
+#      ownership: give it to the cron user, or put GH_TOKEN in the crontab instead, which skips
+#      this file entirely.
 #
 #   3. Check it by hand first. This does every check but does not press the button:
 #        /path/to/indexer-cron.sh --dry-run
@@ -148,25 +151,52 @@ load_state() {
   done < "$STATE_FILE"
 }
 
+# Write the whole record to $1. The status is CAPTURED, not tested with `if !`: bash does not
+# report a compound command's failed redirect through `!`, so the obvious spelling of this check
+# is dead code (verified on bash 5.3). stderr is dropped so bash's own "Permission denied" does
+# not land on top of the message the caller is about to give.
+write_state_to() {
+  local k var rc=0
+  rm -f "$1" 2>/dev/null || true   # never write through a name someone else may have planted
+  { for k in $KEYS; do var="S_$k"; echo "$k=${!var}"; done; } 2>/dev/null > "$1" || rc=$?
+  return "$rc"
+}
+
+# Say it on stderr, every time, so cron mails it. save_state has seven callers and only the press
+# consults its result; the other six can do nothing but abort the tick under `set -e`, silently,
+# now that bash's own diagnostic is suppressed. The ACK path is one of them and is the common
+# case — a full disk while a press is in flight must not be a quiet stall.
+state_write_failed() {
+  echo "hive-runner indexer: cannot write $STATE_FILE ($1). Check free space and the permissions on $STATE_DIR." >&2
+}
+
 save_state() {
   if [ "$MODE" = dry-run ]; then return 0; fi
-  local k var
-  # stderr is redirected first on purpose: otherwise bash prints its own "Permission denied" for
-  # the failed redirect, on top of the message the caller is about to give.
-  if ! { for k in $KEYS; do var="S_$k"; echo "$k=${!var}"; done; } 2>/dev/null > "$STATE_FILE.tmp"; then
+  if ! write_state_to "$STATE_FILE.tmp"; then
     rm -f "$STATE_FILE.tmp" 2>/dev/null || true
-    return 1          # a full disk or a read-only state dir: the caller decides what to do about it
+    state_write_failed "the record could not be written"
+    return 1
   fi
-  mv -f "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null || return 1   # a rename is atomic: a crash never leaves half a state
+  # A rename is atomic: a crash never leaves half a state. It needs the directory, not the file.
+  if ! mv -f "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null; then
+    rm -f "$STATE_FILE.tmp" 2>/dev/null || true
+    state_write_failed "the record could not replace it"
+    return 1
+  fi
 }
 
 # Can this tick's state be written at all? A press that cannot be remembered is a press we send
 # again: the next tick would load an empty state (nothing in flight, next_due 0) and press once a
 # minute — 60 dispatches an hour — for as long as the disk stays full. So it is checked before
-# pressing, not after. A dry run writes no state, so it probes with a throwaway file instead.
+# pressing, not after. A dry run writes no state, so it rehearses the real thing on a throwaway
+# name: the whole record, then the rename, then the cleanup. An empty file would prove nothing,
+# because creating one still succeeds on a full disk, which is the fault being checked for.
 state_writable() {
   if [ "$MODE" != dry-run ]; then save_state; return $?; fi
-  if ! : 2>/dev/null > "$STATE_FILE.probe"; then return 1; fi
+  if ! write_state_to "$STATE_FILE.tmp"; then rm -f "$STATE_FILE.tmp" 2>/dev/null || true; return 1; fi
+  if ! mv -f "$STATE_FILE.tmp" "$STATE_FILE.probe" 2>/dev/null; then
+    rm -f "$STATE_FILE.tmp" 2>/dev/null || true; return 1
+  fi
   rm -f "$STATE_FILE.probe" 2>/dev/null || true
 }
 
@@ -175,7 +205,9 @@ log() {
   local line
   line="$(date -u -d "@$NOW" +%Y-%m-%dT%H:%M:%SZ)  $*"
   if [ "$MODE" = dry-run ]; then echo "$line"; return 0; fi   # a dry run leaves the log alone
-  echo "$line" >> "$LOG_FILE" 2>/dev/null || true   # if even the log cannot be written, say so on stderr rather than dying here
+  # If even the log cannot be written, the line goes to stderr instead of dying here or vanishing:
+  # a refusal nobody can read is the same as no refusal.
+  if ! echo "$line" >> "$LOG_FILE" 2>/dev/null; then echo "$line" >&2; fi
   if [ -t 1 ]; then echo "$line"; fi   # cron sees nothing: no tty
 }
 
@@ -184,7 +216,8 @@ alert() {
   if [ "$MODE" = dry-run ]; then return 0; fi
   echo "hive-runner indexer: $*" >&2          # cron emails anything printed (set MAILTO)
   if [ -n "$ALERT_CMD" ]; then
-    if ! printf 'hive-runner indexer: %s\n' "$*" | timeout -k 5 "$ALERT_TIMEOUT" sh -c "$ALERT_CMD"; then
+    # The alert command is someone's mail or curl line; it does not need the token, so it is not given it.
+    if ! printf 'hive-runner indexer: %s\n' "$*" | timeout -k 5 "$ALERT_TIMEOUT" env -u GH_TOKEN sh -c "$ALERT_CMD"; then
       log "warning: HIVE_RUNNER_ALERT_CMD failed"
     fi
   fi
@@ -317,13 +350,24 @@ print_status() {
 }
 
 # --- one tick --------------------------------------------------------------------------------------
-mkdir -p "$STATE_DIR"
+if ! mkdir -p "$STATE_DIR" 2>/dev/null; then
+  echo "hive-runner indexer: cannot create $STATE_DIR, so nothing can be recorded. Check free space and the permissions on its parent." >&2
+  exit 1
+fi
 NOW="${HIVE_RUNNER_NOW:-$(date -u +%s)}"   # HIVE_RUNNER_NOW lets the tests set the clock
 
 if [ "$MODE" = status ]; then load_state; print_status; exit 0; fi
 
 # 1. One copy at a time: if the previous tick is still busy (say a slow GitHub), this one leaves.
 if ! command -v flock >/dev/null 2>&1; then load_state; fail "flock is not installed (package util-linux)"; fi
+if ! command -v stat >/dev/null 2>&1; then load_state; fail "stat is not installed (package coreutils)"; fi
+# `exec 9> "$LOCK_FILE" 2>/dev/null` would redirect THIS SHELL's stderr to /dev/null for the rest
+# of the run — exec's redirections are the shell's own — and every later alert would vanish. So the
+# file is tried with an ordinary append first, and exec runs only once that is known to work.
+if ! : 2>/dev/null >> "$LOCK_FILE"; then
+  echo "hive-runner indexer: cannot create the lock file $LOCK_FILE. Check free space and the permissions on $STATE_DIR." >&2
+  exit 1
+fi
 exec 9> "$LOCK_FILE"
 if ! flock -n 9; then log "skip: the previous tick is still running (lock held)"; exit 0; fi
 load_state
@@ -339,19 +383,37 @@ if [ "$MODE" = tick ] && [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE")" -gt 10
 # The env file is sourced, so whatever is in it runs here as this user: anyone who can write it
 # chooses what this script does, and anyone who can read it has the token. The header asks for
 # `install -m 600`; this is what makes that instruction load-bearing rather than advisory.
+#
+# It is opened ONCE and every check is made on that descriptor, because checking a path and then
+# sourcing the same path are two separate resolutions. Anyone who can create names in the file's
+# directory can swap a symlink between the two (won in 10 of 40 ticks in review), and `.` searches
+# $PATH for a name with no slash in it, which substitutes a different file with no race at all.
+# /dev/fd/8 reopens the same inode, so a replaced path cannot be what gets executed.
+case "$ENV_FILE" in */*) ;; *) ENV_FILE="./$ENV_FILE" ;; esac
+if [ -e "$ENV_FILE" ] && [ ! -f "$ENV_FILE" ]; then
+  # Never open a FIFO or a device here: it would block this tick and every later one behind the lock.
+  fail "$ENV_FILE is not a regular file; refusing to source it"
+fi
 if [ -f "$ENV_FILE" ]; then
-  env_stat="$(stat -L -c '%a %u' "$ENV_FILE" 2>/dev/null || true)"
-  if [ -z "$env_stat" ]; then fail "could not read the permissions of $ENV_FILE; refusing to source it"; fi
+  if ! exec 8< "$ENV_FILE"; then
+    fail "$ENV_FILE cannot be opened for reading by this user; refusing to source it (chmod 600 $ENV_FILE)"
+  fi
+  if [ ! -f /proc/self/fd/8 ]; then exec 8<&-; fail "$ENV_FILE is not a regular file; refusing to source it"; fi
+  env_stat="$(stat -L -c '%a %u' /proc/self/fd/8 2>/dev/null || true)"
+  if [ -z "$env_stat" ]; then exec 8<&-; fail "could not read the permissions of $ENV_FILE; refusing to source it"; fi
   env_mode="${env_stat%% *}"; env_owner="${env_stat##* }"
-  if ! [[ "$env_mode" =~ ^[0-7]+$ ]]; then fail "could not read the mode of $ENV_FILE ('$env_mode'); refusing to source it"; fi
-  if [ "$env_owner" != "$UID" ]; then
-    fail "$ENV_FILE is owned by uid $env_owner, not by this user (uid $UID); refusing to source it"
+  if ! [[ "$env_mode" =~ ^[0-7]+$ ]]; then exec 8<&-; fail "could not read the mode of $ENV_FILE ('$env_mode'); refusing to source it"; fi
+  if [ "$env_owner" != "$EUID" ]; then
+    exec 8<&-
+    fail "$ENV_FILE is owned by uid $env_owner, not by this user (uid $EUID); refusing to source it"
   fi
   if [ $(( 8#$env_mode & 8#077 )) -ne 0 ]; then
+    exec 8<&-
     fail "$ENV_FILE is readable or writable by group or others (mode $env_mode), and it is sourced as code; refusing to source it: chmod 600 $ENV_FILE"
   fi
-  # shellcheck disable=SC1090
-  . "$ENV_FILE"
+  # shellcheck disable=SC1090,SC1091
+  . /dev/fd/8
+  exec 8<&-
 fi
 if [ -z "${GH_TOKEN:-}" ]; then fail "GH_TOKEN is not set; put it in $ENV_FILE (see this script's header)"; fi
 export GH_TOKEN
@@ -498,9 +560,10 @@ if ! state_writable; then
     exit 1
   fi
   # Nothing here can be said "once": remembering that it was already said needs the very file that
-  # is broken. cron emails one line a tick until the disk or the permissions are put right.
-  echo "hive-runner indexer: cannot write $STATE_FILE, so a press could not be recorded and would repeat every minute. Not pressing. Check free space and the permissions on $STATE_DIR." >&2
-  log "halt: $STATE_FILE is not writable; not pressing until it is"
+  # is broken. So it repeats every tick, through alert() rather than a bare echo — an operator who
+  # set HIVE_RUNNER_ALERT_CMD did so precisely to not depend on cron mail, and this is the fault
+  # this guard exists for.
+  alert "cannot write $STATE_FILE, so a press could not be recorded and would repeat every minute. Not pressing. Check free space and the permissions on $STATE_DIR."
   exit 1
 fi
 if [ "$MODE" = dry-run ]; then log "dry-run: every check passed; would press 'Run workflow' on $REPO"; exit 0; fi
@@ -516,6 +579,6 @@ S_press_after=$press_after; S_late_checks=0
 label="run id not reported, will take the first dispatch run newer than run $press_after"; if [ "$run_id" != 0 ]; then label="run $run_id"; fi
 log "sent: pressed 'Run workflow' ($label); waiting for its ACK, timeout ${S_rto}s"
 if ! save_state; then
-  echo "hive-runner indexer: pressed 'Run workflow' but could not write $STATE_FILE, so the next tick will not know about that press and may send another. Check free space and the permissions on $STATE_DIR." >&2
+  alert "pressed 'Run workflow' but could not record it, so the next tick will not know about that press and may send another. Check free space and the permissions on $STATE_DIR."
   exit 1
 fi
