@@ -15,7 +15,7 @@ world() {
   cp "$HERE/fake-gh" "$W/bin/gh"; chmod +x "$W/bin/gh"
   printf 'Contest indexer\tactive\n' > "$W/workflows.tsv"
   : > "$W/runs.tsv"; : > "$W/calls.log"; : > "$W/alerts"; echo ok > "$W/dispatch"
-  echo 'GH_TOKEN=not-a-real-token' > "$W/env"
+  echo 'GH_TOKEN=not-a-real-token' > "$W/env"; chmod 600 "$W/env"   # as the install step prescribes
   BINPATH="$W/bin:$PATH"
   T=1800000000
   echo; echo "== $1"
@@ -303,7 +303,7 @@ world "Missing pieces are named, not hidden"
 : > "$W/env"; tick
 check "no token: says where it belongs" has "$W/state/indexer.log" "GH_TOKEN is not set; put it in $W/env"
 world "Missing gh"
-mkdir "$W/nogh"; for t in date flock timeout mkdir cat mv wc tr cut sh sed; do ln -s "$(command -v "$t")" "$W/nogh/$t"; done
+mkdir "$W/nogh"; for t in date flock timeout mkdir cat mv wc tr cut sh sed stat; do ln -s "$(command -v "$t")" "$W/nogh/$t"; done
 BINPATH="$W/nogh"; tick
 check "no gh: says how to get it" has "$W/state/indexer.log" "gh is not installed: https://cli.github.com"
 world "Workflow name is wrong"
@@ -327,6 +327,77 @@ world "--status shows what it has learnt"
 cycle 20; later 30; tick --status
 check "EstimatedRTT, DevRTT and timeout are shown" has "$W/out" "EstimatedRTT    20.0s, DevRTT 10.0s"
 sed 's/^/        /' "$W/out"
+
+world "The sourced env file at the documented mode 600 is accepted"
+chmod 600 "$W/env"; tick
+check "the install the header prescribes works" is "$(presses)" 1
+
+world "An env file others can read is refused: the token stops being a secret"
+chmod 640 "$W/env"; tick
+check "it refuses to source it, and says how to fix it" has "$W/state/indexer.log" "refusing to source it: chmod 600"
+check "naming the mode it found" has "$W/state/indexer.log" "(mode 640)"
+check "it presses nothing" is "$(presses)" 0
+check "and reaches GitHub for nothing at all" not test -s "$W/calls.log"
+later 120; tick; later 240; tick
+check "after three refusals in a row a human is told" has "$W/alerts" "failures in a row"
+
+world "An env file group-writable is refused: someone else would choose what runs"
+chmod 620 "$W/env"; tick
+check "it refuses to source it" has "$W/state/indexer.log" "refusing to source it: chmod 600"
+check "and presses nothing" is "$(presses)" 0
+
+world "An env file world-writable is refused as well"
+chmod 602 "$W/env"; tick
+check "it refuses to source it" has "$W/state/indexer.log" "refusing to source it: chmod 600"
+check "and presses nothing" is "$(presses)" 0
+
+world "Mode 700 is fine: only the group and other bits matter"
+chmod 700 "$W/env"; tick
+check "an executable-but-private file is still private" is "$(presses)" 1
+
+world "An env file owned by someone else is refused"
+if [ "$(id -u)" = 0 ]; then
+  echo "  skip  (running as root: every file is this user's)"
+else
+  env HIVE_RUNNER_ENV=/etc/hostname PATH="$BINPATH" FAKE_GH_DIR="$W" HIVE_RUNNER_NOW="$T" \
+      HIVE_RUNNER_STATE_DIR="$W/state" HIVE_RUNNER_CALL_TIMEOUT=2 \
+      "$BASH" "$SCRIPT" > "$W/out" 2> "$W/err" || true
+  check "it refuses a file it does not own" has "$W/state/indexer.log" "refusing to source it"
+  check "and presses nothing" is "$(presses)" 0
+fi
+
+world "A press that cannot be recorded is not sent: a full disk must not become 60 presses an hour"
+if [ "$(id -u)" = 0 ]; then
+  echo "  skip  (running as root: a read-only directory is still writable)"
+else
+  cycle 20                           # one healthy cycle first, so a state and a lock already exist
+  before=$(presses)
+  chmod 500 "$W/state"               # no new file can be created here: a full disk, in effect
+  T=$(st next_due); tick
+  check "the press is withheld, because it could not be recorded" is "$(presses)" "$before"
+  check "it says so on stderr, where cron mails it" has "$W/err" "cannot write"
+  check "and names the directory to look at" has "$W/err" "$W/state"
+  check "the tick fails, so cron does not think it went fine" not is "$RC" 0
+  later 60; tick
+  check "the next tick presses nothing either" is "$(presses)" "$before"
+  chmod 700 "$W/state"               # the disk is fixed
+  later 60; tick
+  check "once the state can be written, it presses" is "$(presses)" "$(( before + 1 ))"
+  check "and remembers that press" is "$(st pending_since)" "$T"
+fi
+
+world "--dry-run reports an unwritable state instead of claiming it would press"
+if [ "$(id -u)" = 0 ]; then
+  echo "  skip  (running as root: a read-only directory is still writable)"
+else
+  tick --dry-run                     # a first dry run, which creates the lock file
+  check "it would press while the state folder is writable" has "$W/out" "every check passed; would press"
+  chmod 500 "$W/state"
+  tick --dry-run
+  check "with the folder read-only it says it would NOT press" has "$W/out" "would NOT press"
+  check "and no longer claims every check passed" not has "$W/out" "every check passed; would press"
+  chmod 700 "$W/state"
+fi
 
 echo
 echo "$PASSED passed, $FAILED failed"

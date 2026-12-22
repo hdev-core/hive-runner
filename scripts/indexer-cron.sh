@@ -38,6 +38,8 @@
 #   2. Put it somewhere only this user can read:
 #        install -m 600 /dev/null ~/.hive-runner-indexer.env
 #        echo 'GH_TOKEN=github_pat_...' > ~/.hive-runner-indexer.env
+#      That mode is enforced, not advised: this file is sourced as code, so the script refuses to
+#      run if it is owned by another user, or if group or others can read or write it.
 #
 #   3. Check it by hand first. This does every check but does not press the button:
 #        /path/to/indexer-cron.sh --dry-run
@@ -149,8 +151,23 @@ load_state() {
 save_state() {
   if [ "$MODE" = dry-run ]; then return 0; fi
   local k var
-  for k in $KEYS; do var="S_$k"; echo "$k=${!var}"; done > "$STATE_FILE.tmp"
-  mv -f "$STATE_FILE.tmp" "$STATE_FILE"   # a rename is atomic: a crash never leaves half a state
+  # stderr is redirected first on purpose: otherwise bash prints its own "Permission denied" for
+  # the failed redirect, on top of the message the caller is about to give.
+  if ! { for k in $KEYS; do var="S_$k"; echo "$k=${!var}"; done; } 2>/dev/null > "$STATE_FILE.tmp"; then
+    rm -f "$STATE_FILE.tmp" 2>/dev/null || true
+    return 1          # a full disk or a read-only state dir: the caller decides what to do about it
+  fi
+  mv -f "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null || return 1   # a rename is atomic: a crash never leaves half a state
+}
+
+# Can this tick's state be written at all? A press that cannot be remembered is a press we send
+# again: the next tick would load an empty state (nothing in flight, next_due 0) and press once a
+# minute — 60 dispatches an hour — for as long as the disk stays full. So it is checked before
+# pressing, not after. A dry run writes no state, so it probes with a throwaway file instead.
+state_writable() {
+  if [ "$MODE" != dry-run ]; then save_state; return $?; fi
+  if ! : 2>/dev/null > "$STATE_FILE.probe"; then return 1; fi
+  rm -f "$STATE_FILE.probe" 2>/dev/null || true
 }
 
 # --- output ----------------------------------------------------------------------------------------
@@ -158,7 +175,7 @@ log() {
   local line
   line="$(date -u -d "@$NOW" +%Y-%m-%dT%H:%M:%SZ)  $*"
   if [ "$MODE" = dry-run ]; then echo "$line"; return 0; fi   # a dry run leaves the log alone
-  echo "$line" >> "$LOG_FILE"
+  echo "$line" >> "$LOG_FILE" 2>/dev/null || true   # if even the log cannot be written, say so on stderr rather than dying here
   if [ -t 1 ]; then echo "$line"; fi   # cron sees nothing: no tty
 }
 
@@ -319,8 +336,23 @@ if [ "$MODE" = tick ] && [ "$S_pending_since" != 0 ] && [ "$NOW" -lt "$S_check_d
 if [ "$MODE" = tick ] && [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE")" -gt 1048576 ]; then mv -f "$LOG_FILE" "$LOG_FILE.1"; fi
 
 # 3. Credentials and tools.
-# shellcheck disable=SC1090
-if [ -f "$ENV_FILE" ]; then . "$ENV_FILE"; fi
+# The env file is sourced, so whatever is in it runs here as this user: anyone who can write it
+# chooses what this script does, and anyone who can read it has the token. The header asks for
+# `install -m 600`; this is what makes that instruction load-bearing rather than advisory.
+if [ -f "$ENV_FILE" ]; then
+  env_stat="$(stat -L -c '%a %u' "$ENV_FILE" 2>/dev/null || true)"
+  if [ -z "$env_stat" ]; then fail "could not read the permissions of $ENV_FILE; refusing to source it"; fi
+  env_mode="${env_stat%% *}"; env_owner="${env_stat##* }"
+  if ! [[ "$env_mode" =~ ^[0-7]+$ ]]; then fail "could not read the mode of $ENV_FILE ('$env_mode'); refusing to source it"; fi
+  if [ "$env_owner" != "$UID" ]; then
+    fail "$ENV_FILE is owned by uid $env_owner, not by this user (uid $UID); refusing to source it"
+  fi
+  if [ $(( 8#$env_mode & 8#077 )) -ne 0 ]; then
+    fail "$ENV_FILE is readable or writable by group or others (mode $env_mode), and it is sourced as code; refusing to source it: chmod 600 $ENV_FILE"
+  fi
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+fi
 if [ -z "${GH_TOKEN:-}" ]; then fail "GH_TOKEN is not set; put it in $ENV_FILE (see this script's header)"; fi
 export GH_TOKEN
 if ! command -v gh >/dev/null 2>&1; then fail "gh is not installed: https://cli.github.com"; fi
@@ -458,6 +490,19 @@ if [ "$S_busy_id" != 0 ]; then
 fi
 
 # 7. Send: press the button, and wait for the ACK on later ticks.
+# Prove first that the press can be remembered: an unrecorded press is repeated by every tick that
+# follows, and 60 presses an hour is a worse fault than no press at all.
+if ! state_writable; then
+  if [ "$MODE" = dry-run ]; then
+    log "dry-run: every other check passed, but $STATE_FILE cannot be written, so it would NOT press"
+    exit 1
+  fi
+  # Nothing here can be said "once": remembering that it was already said needs the very file that
+  # is broken. cron emails one line a tick until the disk or the permissions are put right.
+  echo "hive-runner indexer: cannot write $STATE_FILE, so a press could not be recorded and would repeat every minute. Not pressing. Check free space and the permissions on $STATE_DIR." >&2
+  log "halt: $STATE_FILE is not writable; not pressing until it is"
+  exit 1
+fi
 if [ "$MODE" = dry-run ]; then log "dry-run: every check passed; would press 'Run workflow' on $REPO"; exit 0; fi
 press_after=0   # the newest run that exists before this press; only a newer one can be its ACK
 while IFS=$'\t' read -r id _; do
@@ -470,4 +515,7 @@ S_pending_since=$NOW; S_pending_id=$run_id; S_next_due=$(( NOW + INTERVAL )); S_
 S_press_after=$press_after; S_late_checks=0
 label="run id not reported, will take the first dispatch run newer than run $press_after"; if [ "$run_id" != 0 ]; then label="run $run_id"; fi
 log "sent: pressed 'Run workflow' ($label); waiting for its ACK, timeout ${S_rto}s"
-save_state
+if ! save_state; then
+  echo "hive-runner indexer: pressed 'Run workflow' but could not write $STATE_FILE, so the next tick will not know about that press and may send another. Check free space and the permissions on $STATE_DIR." >&2
+  exit 1
+fi
