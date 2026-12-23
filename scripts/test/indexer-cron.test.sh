@@ -25,11 +25,17 @@ world() {
 # One cron tick at time T.   tick [--dry-run | --status]   (ALERT_CMD, if set, replaces the alert command)
 tick() {
   local acmd="cat >> '$W/alerts'"; if [ -n "${ALERT_CMD:-}" ]; then acmd="$ALERT_CMD"; fi
-  env PATH="$BINPATH" FAKE_GH_DIR="$W" HIVE_RUNNER_NOW="$T" HIVE_RUNNER_ENV="$W/env" \
-      HIVE_RUNNER_STATE_DIR="$W/state" HIVE_RUNNER_CALL_TIMEOUT=2 \
+  # timeout wraps env, not the other way round: env resolves its command with the NEW PATH, and one
+  # world deliberately removes timeout from it.
+  timeout -k 5 30 env PATH="$BINPATH" FAKE_GH_DIR="$W" HIVE_RUNNER_NOW="$T" HIVE_RUNNER_ENV="$W/env" \
+      HIVE_RUNNER_STATE_DIR="${STATE_DIR_OVERRIDE:-$W/state}" HIVE_RUNNER_CALL_TIMEOUT=2 \
       HIVE_RUNNER_ALERT_CMD="$acmd" \
       "$BASH" "$SCRIPT" "$@" > "$W/out" 2> "$W/err"
   RC=$?
+  # 30s is far longer than anything here legitimately takes (the slowest world waits 3s). A tick that
+  # hits it has wedged — a FIFO or a symlink the script opened instead of refusing — and the suite
+  # must report that as a failure rather than hanging forever, which is what it used to do.
+  if [ "$RC" = 124 ] || [ "$RC" = 137 ]; then echo "  !! tick did not return within 30s (wedged)"; fi
 }
 later()   { T=$(( T + $1 )); }                                   # the clock moves on
 finish()  {  # finish <run id> <seconds it took> <conclusion>: GitHub completes a run
@@ -512,7 +518,10 @@ check "a private directory is fine" is "$(presses)" 1
 world "The state directory is held to the same rule as the token file"
 tick                                       # a healthy tick first, so the directory exists
 chmod 777 "$W/state"; later 600; tick
-check "a world-writable state directory is refused" has "$W/state/indexer.log" "can be written by group or others"
+# Stderr, not the log: the refusal must come BEFORE anything is written in the suspect directory,
+# so there is deliberately nothing to log it with. (A symlinked log is the whole point.)
+check "a world-writable state directory is refused" has "$W/err" "can be written by group or others"
+check "and the refusal is not written into the suspect directory" not has "$W/state/indexer.log" "can be written by group or others"
 check "and no second press goes out" is "$(presses)" 1
 chmod 700 "$W/state"
 
@@ -540,13 +549,70 @@ check "nor does it reach the alert channel" not has "$W/alerts" "ghp_SECRET_abcd
 
 world "The lock is never handed to a child, which would wedge every later tick"
 echo 'HTTP 401' > "$W/dispatch"            # three failures in a row, so the alert command runs
-acmd="readlink /proc/self/fd/9 > '$W/childfd9' 2>&1; printenv GH_TOKEN >> '$W/childenv'; cat > /dev/null"
+acmd="readlink -v /proc/self/fd/9 > '$W/childfd9' 2>&1; printenv GH_TOKEN >> '$W/childenv'; cat > /dev/null"
 ALERT_CMD="$acmd" tick; later 120
 ALERT_CMD="$acmd" tick; later 240
 ALERT_CMD="$acmd" tick
 check "the alert fired, so the child really ran" has "$W/state/indexer.log" "ALERT: 3 failures in a row"
 check "the child has no fd 9 at all" not has "$W/childfd9" "lock"
 check "and no GH_TOKEN either" test ! -s "$W/childenv"
+
+world "The lock is not handed to gh either, only to the alert command"
+cat > "$W/bin/gh" <<EOS
+#!/usr/bin/env bash
+{ echo ran; readlink -v /proc/self/fd/9; } > '$W/ghfd9' 2>&1
+echo "error: nope" >&2
+exit 1
+EOS
+chmod +x "$W/bin/gh"
+tick
+check "gh really ran" has "$W/ghfd9" "ran"
+check "and it had no fd 9" not has "$W/ghfd9" "lock"
+
+world "A token wrapped across two lines is still masked"
+cat > "$W/bin/gh" <<EOS
+#!/usr/bin/env bash
+echo "error: proxy rejected request Authorization=Bearer \${GH_TOKEN:0:12}" >&2
+echo "\${GH_TOKEN:12} (continued)" >&2
+exit 1
+EOS
+chmod +x "$W/bin/gh"
+echo 'GH_TOKEN=ghp_SECRET_abcdef1234567890' > "$W/env"; chmod 600 "$W/env"
+tick; later 120; tick; later 240; tick
+check "the pieces are not rejoined into the token in the log" not has "$W/state/indexer.log" "ghp_SECRET_a bcdef1234567890"
+check "nor is the token itself there in any form" not has "$W/state/indexer.log" "bcdef1234567890"
+check "nor does either reach the alert channel" not has "$W/alerts" "bcdef1234567890"
+
+world "A world-writable state directory is refused BEFORE anything is written in it"
+echo "please do not truncate me" > "$W/victim"
+mkdir -p "$W/state"; chmod 777 "$W/state"
+ln -s "$W/victim" "$W/state/lock"
+tick
+check "the directory is refused" has "$W/err" "can be written by group or others"
+check "and the symlinked lock was never truncated" has "$W/victim" "please do not truncate me"
+check "and nothing was appended into it either" not has "$W/victim" "hive-runner indexer"
+check "and nothing is pressed" is "$(presses)" 0
+rm -f "$W/state/lock"; chmod 700 "$W/state"
+
+world "A parent directory others can write is refused too"
+mkdir -p "$W/open/inner"; chmod 777 "$W/open"; chmod 700 "$W/open/inner"
+STATE_DIR_OVERRIDE="$W/open/inner" tick
+check "it names the parent, not just the leaf" has "$W/err" "is above"
+check "and says how to fix it" has "$W/err" "chmod go-w"
+check "and presses nothing" is "$(presses)" 0
+
+world "gh.err is checked like every other name in the state directory"
+mkdir -p "$W/state"; mkfifo "$W/state/gh.err"
+tick
+check "a FIFO there is refused, not opened" has "$W/err" "is not a regular file"
+check "rather than wedging the tick while holding the lock" is "$(presses)" 0
+rm -f "$W/state/gh.err"
+
+world "A missing timeout is named like the other missing tools"
+mkdir "$W/noto"; for t in date flock mkdir cat mv wc tr cut sh sed stat env; do ln -s "$(command -v "$t")" "$W/noto/$t"; done
+cp "$W/bin/gh" "$W/noto/gh"; chmod +x "$W/noto/gh"
+BINPATH="$W/noto"; tick
+check "it says which tool and which package" has "$W/state/indexer.log" "timeout is not installed (package coreutils)"
 
 echo
 echo "$PASSED passed, $FAILED failed"

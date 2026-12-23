@@ -28,9 +28,11 @@
 #     it), but a press still in flight after 3 hours means the leaderboard is dead: one alert.
 #   - Keepalive: if GitHub switched the workflow off for inactivity, it is switched back on.
 #
-# INSTALL (any always-on Linux box with bash, flock, timeout, stat, env, cron, gh and /proc; no root
-# needed). The token file and the state directory must be owned by this user (or root) and not
-# writable by group or others: a name in a directory someone else can write can be swapped under us.
+# INSTALL (any always-on Linux box with bash, coreutils (date, stat, timeout, mktemp, realpath),
+# flock, env, sh, cron, gh and /proc; no root needed). The token file and the state directory must
+# be owned by this user (or root) and not writable by group or others, and so must every directory
+# above them unless it is sticky like /tmp: a name in a directory someone else can write can be
+# swapped under us, and so can a whole directory inside a parent someone else can write.
 #
 #   1. Create a fine-grained token at https://github.com/settings/personal-access-tokens
 #      - Repository access: only hdev-core/hive-runner
@@ -119,6 +121,9 @@ case "${1:-}" in
   --status)  MODE=status ;;
   *) echo "usage: indexer-cron.sh [--dry-run | --status]" >&2; exit 2 ;;
 esac
+if [ "$MODE" = dry-run ] && ! command -v mktemp >/dev/null 2>&1; then
+  echo "hive-runner indexer: mktemp is not installed (package coreutils)" >&2; exit 1
+fi
 if [ "$MODE" = dry-run ]; then ERR_FILE="$(mktemp)"; trap 'rm -f "$ERR_FILE"' EXIT; fi   # a dry run leaves no trace
 
 # --- state: survives between ticks in a small key=value file --------------------------------------
@@ -262,18 +267,39 @@ fail() {
 # under us between the check and the open. (Measured in review: a symlink flipped in that window ran
 # attacker code 9 times in 40 ticks before the descriptor fix, and can still wedge a tick on a FIFO.)
 # Owned by this user or by root, and not writable by group or others. Nothing else will do.
-require_private_dir() {   # require_private_dir <dir> <what it holds>
-  local d="$1" what="$2" st owner mode
+# One call has to run before the log, the lock and the state exist, because it is the directory
+# holding all three that is under suspicion: fail() would write into it to complain about it.
+refuse_early() { echo "hive-runner indexer: $1" >&2; exit 1; }
+
+require_private_dir() {   # require_private_dir <dir> <what it holds> [early]
+  local d="$1" what="$2" report=fail st owner mode p
+  if [ "${3:-}" = early ]; then report=refuse_early; fi
   st="$(stat -L -c '%u %a' "$d" 2>/dev/null || true)"
-  if [ -z "$st" ]; then fail "could not read the permissions of $d, which holds $what"; fi
+  if [ -z "$st" ]; then "$report" "could not read the permissions of $d, which holds $what"; fi
   owner="${st%% *}"; mode="${st##* }"
-  if ! [[ "$mode" =~ ^[0-7]+$ ]]; then fail "could not read the mode of $d ('$mode'), which holds $what"; fi
+  if ! [[ "$mode" =~ ^[0-7]+$ ]]; then "$report" "could not read the mode of $d ('$mode'), which holds $what"; fi
   if [ "$owner" != "$EUID" ] && [ "$owner" != 0 ]; then
-    fail "$d holds $what but is owned by uid $owner, neither this user (uid $EUID) nor root; refusing to use it"
+    "$report" "$d holds $what but is owned by uid $owner, neither this user (uid $EUID) nor root; refusing to use it"
   fi
   if [ $(( 8#$mode & 8#022 )) -ne 0 ]; then
-    fail "$d holds $what and can be written by group or others (mode $mode), so a name in it can be swapped under us; refusing to use it: chmod go-w $d"
+    "$report" "$d holds $what and can be written by group or others (mode $mode), so a name in it can be swapped under us; refusing to use it: chmod go-w $d"
   fi
+  # And every directory above it. A parent that others can write is a parent in which this whole
+  # directory can be renamed away and a prepared one put in its place, which defeats the check above.
+  # The sticky bit is the exception, because it is precisely the rule that stops anyone removing a
+  # name that is not theirs: /tmp is 1777 and safe, a plain 777 parent is not.
+  p="$(realpath -e "$d" 2>/dev/null || echo "$d")"
+  case "$p" in /*) ;; *) p="$PWD/$p" ;; esac
+  while [ "$p" != / ]; do
+    p="${p%/*}"; if [ -z "$p" ]; then p=/; fi
+    st="$(stat -L -c '%u %a' "$p" 2>/dev/null || true)"
+    if [ -z "$st" ]; then break; fi      # an ancestor we cannot read is one we cannot judge or fix
+    mode="${st##* }"
+    if ! [[ "$mode" =~ ^[0-7]+$ ]]; then break; fi
+    if [ $(( 8#$mode & 8#022 )) -ne 0 ] && [ $(( 8#$mode & 8#1000 )) -eq 0 ]; then
+      "$report" "$p is above $d, which holds $what, and can be written by group or others (mode $mode) without the sticky bit, so $d itself can be swapped under us; refusing to use it: chmod go-w $p"
+    fi
+  done
 }
 
 # --- talking to GitHub -----------------------------------------------------------------------------
@@ -286,6 +312,25 @@ gh_call() {
   # gh redacts its own messages, but a proxy or transport error can quote the Authorization header
   # back at us, and GH_ERR is interpolated into failures that reach the log and HIVE_RUNNER_ALERT_CMD.
   if [ -n "${GH_TOKEN:-}" ]; then GH_ERR="${GH_ERR//"$GH_TOKEN"/***}"; GH_OUT="${GH_OUT//"$GH_TOKEN"/***}"; fi
+  # The literal is not enough. explain() joins these lines with spaces, so a token that gh wrapped
+  # across two lines is reassembled AFTER the substitution above and rides out whole (measured in
+  # review: "ghp_SECRET_a bcdef1234567890" in the log and in the alert). Match it whitespace-
+  # insensitively as well, and mask anything else token-shaped in case the quoted token is not ours.
+  if [ -n "${GH_TOKEN:-}" ]; then
+    local tok_re
+    tok_re="$(printf '%s' "$GH_TOKEN" | tr -cd 'A-Za-z0-9_' | sed 's/./&[[:space:]]*/g')"
+    if [ -n "$tok_re" ]; then
+      # -z: the whole text in one pattern space, so [[:space:]] matches the newline the wrap put
+      # there. Per-line sed cannot see across it, which is exactly how the wrapped token got out.
+      GH_ERR="$(printf '%s' "$GH_ERR" | sed -zE "s/$tok_re/***/g")"
+      GH_OUT="$(printf '%s' "$GH_OUT" | sed -zE "s/$tok_re/***/g")"
+    fi
+  fi
+  GH_ERR="$(printf '%s' "$GH_ERR" | sed -zE 's/(gh[pousr]_|github_pat_)[A-Za-z0-9_-]{16,}/***/g')"
+  GH_OUT="$(printf '%s' "$GH_OUT" | sed -zE 's/(gh[pousr]_|github_pat_)[A-Za-z0-9_-]{16,}/***/g')"
+  # gh's raw text held the token: empty the file rather than removing it, because the directory may
+  # be read-only by then and a missing gh.err would make the next tick's own redirect fail.
+  : 2>/dev/null > "$ERR_FILE" || true
   return "$GH_RC"
 }
 
@@ -382,17 +427,22 @@ if ! mkdir -p "$STATE_DIR" 2>/dev/null; then
   echo "hive-runner indexer: cannot create $STATE_DIR, so nothing can be recorded. Check free space and the permissions on its parent." >&2
   exit 1
 fi
+# This runs BEFORE the lock probe, the name checks and the first log line, because all three write
+# into this directory: checking it afterwards would mean a world-writable directory had already had
+# a symlinked lock truncated, or the refusal itself appended into a victim file, before we refused.
+require_private_dir "$STATE_DIR" "the state, the log and the lock" early
 # The state, the log and the lock all live here, and the log carries gh's error text. A directory
 # others can write is one where any of those names can be a symlink to somewhere else by the time
 # we write. None of these may be a directory either: renaming a file onto a directory name SUCCEEDS
 # by moving it inside, which would leave save_state reporting success while the state never loads —
 # the 60-presses-an-hour fault this script exists to avoid, silently.
-for state_name in "$STATE_FILE" "$STATE_FILE.tmp" "$STATE_FILE.probe" "$LOG_FILE" "$LOCK_FILE"; do
+for state_name in "$STATE_FILE" "$STATE_FILE.tmp" "$STATE_FILE.probe" "$LOG_FILE" "$LOG_FILE.1" "$LOCK_FILE" "$ERR_FILE"; do
   if [ -e "$state_name" ] && [ ! -f "$state_name" ]; then
     echo "hive-runner indexer: $state_name is not a regular file; refusing to use it." >&2
     exit 1
   fi
 done
+if ! command -v date >/dev/null 2>&1; then refuse_early "date is not installed (package coreutils)"; fi
 NOW="${HIVE_RUNNER_NOW:-$(date -u +%s)}"   # HIVE_RUNNER_NOW lets the tests set the clock
 
 if [ "$MODE" = status ]; then load_state; print_status; exit 0; fi
@@ -411,7 +461,6 @@ fi
 exec 9> "$LOCK_FILE"
 if ! flock -n 9; then log "skip: the previous tick is still running (lock held)"; exit 0; fi
 load_state
-require_private_dir "$STATE_DIR" "the state, the log and the lock"
 
 # 2. The common case: nothing in flight and not due yet. No network, no log line, done.
 if [ "$MODE" = tick ] && [ "$S_pending_since" = 0 ] && [ "$NOW" -lt "$S_next_due" ]; then exit 0; fi
