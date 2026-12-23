@@ -52,6 +52,11 @@ press of "Run workflow" like a message on an unreliable network, borrowing TCP's
 - **Keepalive:** a workflow GitHub disabled after 60 days of repo inactivity is switched back on (with
   an alert); one a person disabled is left off.
 
+Needs `bash`, `flock`, `timeout`, `stat`, `env`, `cron`, `gh` and `/proc` — all present on any ordinary
+Linux box. The token file and the state directory must be owned by the user whose crontab runs it (or by
+root) and must not be writable by group or others: anyone who can create names in those directories can
+swap one under the script between the moment it checks a file and the moment it opens it.
+
 Install, as an ordinary user (no root):
 
 ```
@@ -71,9 +76,13 @@ MAILTO=you@example.com
 
 The script wakes every minute but presses only every `HIVE_RUNNER_INTERVAL` seconds (600 by default);
 most minutes it reads one small file and exits without a network call. It prints nothing unless a human
-is needed, so cron's `MAILTO` delivers exactly the alerts, and `HIVE_RUNNER_ALERT_CMD` gets each of them
-too (it is run without `GH_TOKEN` in its environment). The one thing neither can report is a state
-directory that cannot be created at all: there is nowhere to log it, so it goes to stderr and stops there.
+is needed, so cron's `MAILTO` delivers exactly the alerts, and `HIVE_RUNNER_ALERT_CMD` gets the alerts too
+(it is run without `GH_TOKEN` in its environment and without the lock, so an alert command that
+backgrounds something cannot wedge the next tick). **Keep `MAILTO` set even if you wire up
+`HIVE_RUNNER_ALERT_CMD`:** the faults that happen before, or because, the state and log cannot be used
+reach stderr only — an uncreatable state directory or lock file, a state name that is not a regular file,
+an invalid setting, a failed state write, and a log that cannot be written. There is nowhere to log those
+and no state to remember having said them, so they repeat on stderr every tick until they are fixed.
 Its log and state live in `~/.local/state/hive-runner/`; `indexer-cron.sh --status` shows what it has
 learnt. All settings are in the script's header. Tests: `bash scripts/test/indexer-cron.test.sh` (any
 Linux; a pretend GitHub, so no token or network needed).

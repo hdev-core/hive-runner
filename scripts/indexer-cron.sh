@@ -28,7 +28,9 @@
 #     it), but a press still in flight after 3 hours means the leaderboard is dead: one alert.
 #   - Keepalive: if GitHub switched the workflow off for inactivity, it is switched back on.
 #
-# INSTALL (any always-on Linux box with bash, flock, timeout, stat, env, cron and gh; no root needed)
+# INSTALL (any always-on Linux box with bash, flock, timeout, stat, env, cron, gh and /proc; no root
+# needed). The token file and the state directory must be owned by this user (or root) and not
+# writable by group or others: a name in a directory someone else can write can be swapped under us.
 #
 #   1. Create a fine-grained token at https://github.com/settings/personal-access-tokens
 #      - Repository access: only hdev-core/hive-runner
@@ -206,9 +208,12 @@ log() {
   line="$(date -u -d "@$NOW" +%Y-%m-%dT%H:%M:%SZ)  $*"
   if [ "$MODE" = dry-run ]; then echo "$line"; return 0; fi   # a dry run leaves the log alone
   # If even the log cannot be written, the line goes to stderr instead of dying here or vanishing:
-  # a refusal nobody can read is the same as no refusal.
-  if ! echo "$line" >> "$LOG_FILE" 2>/dev/null; then echo "$line" >&2; fi
-  if [ -t 1 ]; then echo "$line"; fi   # cron sees nothing: no tty
+  # a refusal nobody can read is the same as no refusal. The order matters and is the same trap as in
+  # write_state_to: stderr is redirected BEFORE the append, or bash's own "Permission denied" (with a
+  # line number) lands on top of the line. It must stay a simple command: wrapped in braces, the
+  # failure would not be reported at all and the fallback would be dead code.
+  if ! echo "$line" 2>/dev/null >> "$LOG_FILE"; then echo "$line" >&2
+  elif [ -t 1 ]; then echo "$line"; fi   # cron sees nothing: no tty
 }
 
 alert() {
@@ -216,8 +221,10 @@ alert() {
   if [ "$MODE" = dry-run ]; then return 0; fi
   echo "hive-runner indexer: $*" >&2          # cron emails anything printed (set MAILTO)
   if [ -n "$ALERT_CMD" ]; then
-    # The alert command is someone's mail or curl line; it does not need the token, so it is not given it.
-    if ! printf 'hive-runner indexer: %s\n' "$*" | timeout -k 5 "$ALERT_TIMEOUT" env -u GH_TOKEN sh -c "$ALERT_CMD"; then
+    # 9>&-: an alert command that backgrounds anything would otherwise hold the lock and silently
+    # stop every later tick. env -u is hygiene, not a boundary: the token is still in this process,
+    # and an alert command running as this user could read the env file itself.
+    if ! printf 'hive-runner indexer: %s\n' "$*" | timeout -k 5 "$ALERT_TIMEOUT" env -u GH_TOKEN sh -c "$ALERT_CMD" 9>&-; then
       log "warning: HIVE_RUNNER_ALERT_CMD failed"
     fi
   fi
@@ -251,13 +258,34 @@ fail() {
   exit 1
 }
 
+# A file is only as safe as the directory it sits in: anyone who can create names there can swap one
+# under us between the check and the open. (Measured in review: a symlink flipped in that window ran
+# attacker code 9 times in 40 ticks before the descriptor fix, and can still wedge a tick on a FIFO.)
+# Owned by this user or by root, and not writable by group or others. Nothing else will do.
+require_private_dir() {   # require_private_dir <dir> <what it holds>
+  local d="$1" what="$2" st owner mode
+  st="$(stat -L -c '%u %a' "$d" 2>/dev/null || true)"
+  if [ -z "$st" ]; then fail "could not read the permissions of $d, which holds $what"; fi
+  owner="${st%% *}"; mode="${st##* }"
+  if ! [[ "$mode" =~ ^[0-7]+$ ]]; then fail "could not read the mode of $d ('$mode'), which holds $what"; fi
+  if [ "$owner" != "$EUID" ] && [ "$owner" != 0 ]; then
+    fail "$d holds $what but is owned by uid $owner, neither this user (uid $EUID) nor root; refusing to use it"
+  fi
+  if [ $(( 8#$mode & 8#022 )) -ne 0 ]; then
+    fail "$d holds $what and can be written by group or others (mode $mode), so a name in it can be swapped under us; refusing to use it: chmod go-w $d"
+  fi
+}
+
 # --- talking to GitHub -----------------------------------------------------------------------------
 # Every call has a deadline, so a hung network can never leave a stuck copy behind.
 GH_OUT=""; GH_ERR=""; GH_RC=0
 gh_call() {
   GH_RC=0
-  GH_OUT="$(timeout -k 5 "$CALL_TIMEOUT" gh "$@" 2> "$ERR_FILE")" || GH_RC=$?
+  GH_OUT="$(timeout -k 5 "$CALL_TIMEOUT" gh "$@" 2> "$ERR_FILE" 9>&-)" || GH_RC=$?   # 9>&-: never hand the lock to a child
   GH_ERR="$(cat "$ERR_FILE" 2>/dev/null || true)"
+  # gh redacts its own messages, but a proxy or transport error can quote the Authorization header
+  # back at us, and GH_ERR is interpolated into failures that reach the log and HIVE_RUNNER_ALERT_CMD.
+  if [ -n "${GH_TOKEN:-}" ]; then GH_ERR="${GH_ERR//"$GH_TOKEN"/***}"; GH_OUT="${GH_OUT//"$GH_TOKEN"/***}"; fi
   return "$GH_RC"
 }
 
@@ -354,6 +382,17 @@ if ! mkdir -p "$STATE_DIR" 2>/dev/null; then
   echo "hive-runner indexer: cannot create $STATE_DIR, so nothing can be recorded. Check free space and the permissions on its parent." >&2
   exit 1
 fi
+# The state, the log and the lock all live here, and the log carries gh's error text. A directory
+# others can write is one where any of those names can be a symlink to somewhere else by the time
+# we write. None of these may be a directory either: renaming a file onto a directory name SUCCEEDS
+# by moving it inside, which would leave save_state reporting success while the state never loads —
+# the 60-presses-an-hour fault this script exists to avoid, silently.
+for state_name in "$STATE_FILE" "$STATE_FILE.tmp" "$STATE_FILE.probe" "$LOG_FILE" "$LOCK_FILE"; do
+  if [ -e "$state_name" ] && [ ! -f "$state_name" ]; then
+    echo "hive-runner indexer: $state_name is not a regular file; refusing to use it." >&2
+    exit 1
+  fi
+done
 NOW="${HIVE_RUNNER_NOW:-$(date -u +%s)}"   # HIVE_RUNNER_NOW lets the tests set the clock
 
 if [ "$MODE" = status ]; then load_state; print_status; exit 0; fi
@@ -361,6 +400,7 @@ if [ "$MODE" = status ]; then load_state; print_status; exit 0; fi
 # 1. One copy at a time: if the previous tick is still busy (say a slow GitHub), this one leaves.
 if ! command -v flock >/dev/null 2>&1; then load_state; fail "flock is not installed (package util-linux)"; fi
 if ! command -v stat >/dev/null 2>&1; then load_state; fail "stat is not installed (package coreutils)"; fi
+if ! command -v timeout >/dev/null 2>&1; then load_state; fail "timeout is not installed (package coreutils)"; fi
 # `exec 9> "$LOCK_FILE" 2>/dev/null` would redirect THIS SHELL's stderr to /dev/null for the rest
 # of the run — exec's redirections are the shell's own — and every later alert would vanish. So the
 # file is tried with an ordinary append first, and exec runs only once that is known to work.
@@ -371,6 +411,7 @@ fi
 exec 9> "$LOCK_FILE"
 if ! flock -n 9; then log "skip: the previous tick is still running (lock held)"; exit 0; fi
 load_state
+require_private_dir "$STATE_DIR" "the state, the log and the lock"
 
 # 2. The common case: nothing in flight and not due yet. No network, no log line, done.
 if [ "$MODE" = tick ] && [ "$S_pending_since" = 0 ] && [ "$NOW" -lt "$S_next_due" ]; then exit 0; fi
@@ -395,8 +436,14 @@ if [ -e "$ENV_FILE" ] && [ ! -f "$ENV_FILE" ]; then
   fail "$ENV_FILE is not a regular file; refusing to source it"
 fi
 if [ -f "$ENV_FILE" ]; then
+  env_dir="${ENV_FILE%/*}"; if [ -z "$env_dir" ]; then env_dir=/; fi   # no dirname dependency for this
+  require_private_dir "$env_dir" "the token file"
   if ! exec 8< "$ENV_FILE"; then
     fail "$ENV_FILE cannot be opened for reading by this user; refusing to source it (chmod 600 $ENV_FILE)"
+  fi
+  if [ ! -e /proc/self/fd/8 ]; then
+    exec 8<&-
+    fail "could not inspect $ENV_FILE through /proc/self/fd (is /proc mounted?); refusing to source it"
   fi
   if [ ! -f /proc/self/fd/8 ]; then exec 8<&-; fail "$ENV_FILE is not a regular file; refusing to source it"; fi
   env_stat="$(stat -L -c '%a %u' /proc/self/fd/8 2>/dev/null || true)"

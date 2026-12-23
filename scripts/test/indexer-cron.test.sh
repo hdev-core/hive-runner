@@ -8,6 +8,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT="${INDEXER_CRON:-$HERE/../indexer-cron.sh}"   # INDEXER_CRON: test another copy
 PASSED=0; FAILED=0; WORLDS=()
 trap 'chmod -R u+rwx "${WORLDS[@]}" 2>/dev/null; rm -rf "${WORLDS[@]}"' EXIT
+trap 'exit 130' INT   # an interrupted run must not exit 0 and read as a pass
 
 # A fresh world: no state, an active workflow, no runs, a working button, the clock at T.
 world() {
@@ -303,7 +304,7 @@ world "Missing pieces are named, not hidden"
 : > "$W/env"; tick
 check "no token: says where it belongs" has "$W/state/indexer.log" "GH_TOKEN is not set; put it in $W/env"
 world "Missing gh"
-mkdir "$W/nogh"; for t in date flock timeout mkdir cat mv wc tr cut sh sed stat; do ln -s "$(command -v "$t")" "$W/nogh/$t"; done
+mkdir "$W/nogh"; for t in date flock timeout mkdir cat mv wc tr cut sh sed stat env; do ln -s "$(command -v "$t")" "$W/nogh/$t"; done
 BINPATH="$W/nogh"; tick
 check "no gh: says how to get it" has "$W/state/indexer.log" "gh is not installed: https://cli.github.com"
 world "Workflow name is wrong"
@@ -435,12 +436,15 @@ env PATH="$BINPATH" FAKE_GH_DIR="$W" HIVE_RUNNER_NOW="$T" HIVE_RUNNER_ENV="$W/di
 check "a directory is refused the same way" has "$W/state/indexer.log" "is not a regular file"
 
 world "A stale, unwritable state.tmp is cleared, never renamed over the live state"
-cycle 20                                  # a healthy cycle, so there is a real state to protect
+# On the ACK path save_state is the tick's last act, so nothing repairs a bad write afterwards:
+# this is where a dropped redirect status turns into the planted record BECOMING the live state.
+tick                                      # press
+id=$(st pending_id); finish "$id" 20 success; later 60
 printf 'next_due=1\nfails=9\nsrtt_ms=999000\n' > "$W/state/state.tmp"; chmod 400 "$W/state/state.tmp"
-before=$(presses); T=$(st next_due); tick
-check "the press goes out as normal" is "$(presses)" "$(( before + 1 ))"
+tick                                      # the ACK, with the stale .tmp in the way
+check "the ACK is recorded" is "$(st last_ack)" "$T"
 check "the stale record did not become the state" is "$(st fails)" 0
-check "the learnt RTT survived it" is "$(st srtt_ms)" 20000
+check "the RTT learnt from this very ACK is in the state" is "$(st srtt_ms)" 20000
 check "and no .tmp is left behind" test ! -e "$W/state/state.tmp"
 
 world "An unwritable state on the ACK path says so instead of stalling silently"
@@ -472,6 +476,7 @@ cycle 20
 chmod 400 "$W/state/indexer.log"; T=$(st next_due); tick
 check "the press still happens" is "$(presses)" 2
 check "and the line nobody could log is on stderr instead" has "$W/err" "sent: pressed 'Run workflow'"
+check "with nothing raw about permissions alongside it" not has "$W/err" "Permission denied"
 chmod 600 "$W/state/indexer.log"
 
 world "The state files are never written through a name someone else planted"
@@ -490,6 +495,58 @@ ALERT_CMD="printenv GH_TOKEN >> '$W/leak'" tick; later 240
 ALERT_CMD="printenv GH_TOKEN >> '$W/leak'" tick
 check "the alert fired" has "$W/state/indexer.log" "ALERT: 3 failures in a row"
 check "but GH_TOKEN was not in its environment" test ! -s "$W/leak"
+
+world "A token file in a directory others can write is refused: a name there can be swapped under us"
+mkdir -p "$W/open"; cp "$W/env" "$W/open/env"; chmod 600 "$W/open/env"; chmod 777 "$W/open"
+env PATH="$BINPATH" FAKE_GH_DIR="$W" HIVE_RUNNER_NOW="$T" HIVE_RUNNER_ENV="$W/open/env" \
+    HIVE_RUNNER_STATE_DIR="$W/state" HIVE_RUNNER_CALL_TIMEOUT=2 \
+    "$BASH" "$SCRIPT" > "$W/out" 2> "$W/err" || true
+check "the directory is named, with the fix" has "$W/state/indexer.log" "can be written by group or others"
+check "and nothing is pressed" is "$(presses)" 0
+chmod 700 "$W/open"; later 600
+env PATH="$BINPATH" FAKE_GH_DIR="$W" HIVE_RUNNER_NOW="$T" HIVE_RUNNER_ENV="$W/open/env" \
+    HIVE_RUNNER_STATE_DIR="$W/state" HIVE_RUNNER_CALL_TIMEOUT=2 \
+    "$BASH" "$SCRIPT" > "$W/out" 2> "$W/err" || true
+check "a private directory is fine" is "$(presses)" 1
+
+world "The state directory is held to the same rule as the token file"
+tick                                       # a healthy tick first, so the directory exists
+chmod 777 "$W/state"; later 600; tick
+check "a world-writable state directory is refused" has "$W/state/indexer.log" "can be written by group or others"
+check "and no second press goes out" is "$(presses)" 1
+chmod 700 "$W/state"
+
+world "A state file that is a directory is refused, not renamed into"
+mkdir -p "$W/state/state"
+tick
+check "it says which name is wrong" has "$W/err" "is not a regular file"
+check "and presses nothing, instead of pressing every minute" is "$(presses)" 0
+rmdir "$W/state/state"
+
+world "The token never rides out inside gh's own error text"
+cat > "$W/bin/gh" <<EOS
+#!/usr/bin/env bash
+echo "error: proxy rejected request Authorization=Bearer \$GH_TOKEN" >&2
+exit 1
+EOS
+chmod +x "$W/bin/gh"
+echo 'GH_TOKEN=ghp_SECRET_abcdef1234567890' > "$W/env"; chmod 600 "$W/env"
+tick
+check "the failure is reported" has "$W/state/indexer.log" "fail #1"
+check "but the token is masked in it" not has "$W/state/indexer.log" "ghp_SECRET_abcdef1234567890"
+check "and the mask is visible, so nobody wonders what was there" has "$W/state/indexer.log" "***"
+later 120; tick; later 240; tick
+check "nor does it reach the alert channel" not has "$W/alerts" "ghp_SECRET_abcdef1234567890"
+
+world "The lock is never handed to a child, which would wedge every later tick"
+echo 'HTTP 401' > "$W/dispatch"            # three failures in a row, so the alert command runs
+acmd="readlink /proc/self/fd/9 > '$W/childfd9' 2>&1; printenv GH_TOKEN >> '$W/childenv'; cat > /dev/null"
+ALERT_CMD="$acmd" tick; later 120
+ALERT_CMD="$acmd" tick; later 240
+ALERT_CMD="$acmd" tick
+check "the alert fired, so the child really ran" has "$W/state/indexer.log" "ALERT: 3 failures in a row"
+check "the child has no fd 9 at all" not has "$W/childfd9" "lock"
+check "and no GH_TOKEN either" test ! -s "$W/childenv"
 
 echo
 echo "$PASSED passed, $FAILED failed"
